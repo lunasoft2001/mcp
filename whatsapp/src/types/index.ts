@@ -40,7 +40,8 @@ export type WhatsAppStatus =
   | "ready"          // Listo para operar
   | "disconnected"   // Conexión perdida; se reintenta solo
   | "logged_out"     // Dispositivo desvinculado desde el móvil; hace falta QR nuevo
-  | "auth_failure";
+  | "auth_failure"
+  | "auth_stuck";    // Atascado entre "authenticated" y "ready" tras varios reinicios
 
 export interface HealthStatus {
   mcpServer: "ok";

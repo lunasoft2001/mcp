@@ -59,6 +59,8 @@ cp .env.example .env
 | `WA_QR_MAX_RETRIES` | Renovaciones del QR (cada ~20 s) antes de pausar si nadie lo escanea | `5` |
 | `WA_QR_TERMINAL` | `1` = imprimir también el QR en ASCII en el log | `0` |
 | `WA_QR_OPEN` | macOS: `get_whatsapp_qr` abre el QR en Vista Previa | `1` |
+| `WA_AUTH_TIMEOUT_MS` | Máximo entre "sesión aceptada" y "listo" antes de reiniciar solo | `120000` |
+| `WA_AUTH_MAX_RESTARTS` | Reinicios automáticos por ese atasco antes de parar (`auth_stuck`) | `2` |
 
 ---
 
@@ -104,6 +106,7 @@ En ambos casos: WhatsApp en el móvil → **Dispositivos vinculados** → **Vinc
 | Caída de red / Chrome | **Reconecta solo** (5 s, 10 s, 20 s… hasta 2 min) |
 | Sesión cerrada desde el móvil | **Se pausa** (`logged_out`) |
 | Sesión corrupta | **Se pausa** (`auth_failure`) |
+| Se queda en "Cargando WhatsApp..." tras aceptar la sesión | Se reinicia solo conservando la sesión (hasta `WA_AUTH_MAX_RESTARTS` veces) y luego **se pausa** (`auth_stuck`) |
 
 En pausa no se generan QR ni reintentos. Para salir: `get_whatsapp_qr` (genera un QR nuevo) o `reconnect_whatsapp` (reconexión manual; con `resetSession: true` archiva la sesión y obliga a vincular de nuevo).
 
