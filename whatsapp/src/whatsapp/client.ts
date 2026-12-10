@@ -215,15 +215,25 @@ class WhatsAppClient {
     this.setStatus("initializing");
     logger.info("Inicializando cliente WhatsApp...", { sessionPath: config.wa.sessionPath });
     let client: Client | null = null;
+    // Un arranque está "obsoleto" si entretanto hubo un reconnect()/cierre (otra generación)
+    // o si destroyClient() ya soltó este cliente (this.client cambió), aunque la generación
+    // aún no haya avanzado porque reconnect() sigue esperando a destroyClient().
+    const isStale = () => gen !== this.generation || client !== this.client || this.shuttingDown;
     try {
       // createClient() también puede fallar (p.ej. carpeta de sesión sin permisos): va dentro del try.
       client = this.createClient();
       this.client = client;
       await client.initialize();
+      if (isStale()) {
+        await this.disposeStale(client);
+        return;
+      }
       this.watchBrowser(client);
     } catch (err) {
-      // Si entretanto hubo un reconnect() o un cierre, este resultado ya no cuenta.
-      if (gen !== this.generation || this.shuttingDown || this.status === "qr_expired") return;
+      if (isStale() || this.status === "qr_expired") {
+        if (client) await this.disposeStale(client);
+        return;
+      }
       this.lastError = explainInitError(err);
       logger.error("No se pudo iniciar WhatsApp.", { err: this.lastError });
       await this.destroyClient();
@@ -231,6 +241,23 @@ class WhatsAppClient {
       this.scheduleReconnect();
     }
   }
+
+  /**
+   * Cierra un cliente de un arranque obsoleto SIN tocar this.client.
+   * Si reconnect() llegó mientras Chrome aún se lanzaba, el destroy() de entonces no tenía
+   * navegador que cerrar; al terminar el lanzamiento hay que cerrarlo aquí o queda un
+   * Chrome huérfano ocupando el perfil de la sesión.
+   */
+  private async disposeStale(client: Client): Promise<void> {
+    if (client === this.client) return;
+    try {
+      await client.destroy();
+      logger.debug("Cliente de un arranque anterior cerrado.");
+    } catch (err) {
+      logger.debug("Error cerrando cliente obsoleto (ignorado).", { err: String(err) });
+    }
+  }
+
 
   /**
    * Vigila el Chrome interno. Si se cae después de "ready", whatsapp-web.js no emite
