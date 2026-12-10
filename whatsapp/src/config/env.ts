@@ -34,6 +34,10 @@ export const config = {
     qrTerminal: /^(1|true|yes)$/i.test(process.env["WA_QR_TERMINAL"] ?? ""),
     // En macOS, get_whatsapp_qr abre además el QR en Vista Previa. WA_QR_OPEN=0 lo desactiva.
     qrOpen: !/^(0|false|no)$/i.test(process.env["WA_QR_OPEN"] ?? ""),
+    // Máximo que puede tardar el paso "sesión aceptada" → "listo" antes de reiniciar solo.
+    authTimeoutMs: parseInt(process.env["WA_AUTH_TIMEOUT_MS"] ?? "120000", 10) || 120000,
+    // Reinicios automáticos por ese atasco antes de parar y avisar.
+    authMaxRestarts: Math.max(0, parseInt(process.env["WA_AUTH_MAX_RESTARTS"] ?? "2", 10) || 0),
   },
 } as const;
 

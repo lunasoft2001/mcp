@@ -26,7 +26,7 @@ type GroupChatLike = {
 };
 
 /** Estados en los que NO se reintenta solo: hace falta que el usuario actúe (QR o reconnect_whatsapp). */
-const PAUSED_STATES: WhatsAppStatus[] = ["qr_expired", "logged_out", "auth_failure"];
+const PAUSED_STATES: WhatsAppStatus[] = ["qr_expired", "logged_out", "auth_failure", "auth_stuck"];
 
 class WhatsAppClient {
   private client: Client | null = null;
@@ -41,6 +41,10 @@ class WhatsAppClient {
   // (Sustituye al antiguo flag "starting", que podía quedarse bloqueado y descartar reconexiones.)
   private generation = 0;
   private watchedBrowsers = new WeakSet<object>();
+  // Vigilante del paso "authenticated" → "ready" (ver startAuthWatchdog).
+  private authWatchdog: NodeJS.Timeout | null = null;
+  private authStuckCount = 0;
+  private lastLoadingPercent = -1;
   private shuttingDown = false;
   // Avisa de cada cambio de estado (lo usan waitUntilReady y requestQr).
   private events = new EventEmitter();
@@ -98,12 +102,28 @@ class WhatsAppClient {
       if (client !== this.client) return;
       this.watchBrowser(client);
       this.clearQr();
-      logger.info("QR aceptado. Cargando sesión...");
-      this.setStatus("authenticating");
+      // whatsapp-web.js puede emitir "authenticated" varias veces: solo se registra la primera.
+      if (this.status !== "authenticating") {
+        logger.info("Sesión aceptada. Cargando WhatsApp...");
+        this.setStatus("authenticating");
+      }
+      this.startAuthWatchdog(client);
+    });
+
+    client.on("loading_screen", (percent: number | string) => {
+      if (client !== this.client) return;
+      const p = Number(percent);
+      // Una línea cada 25 % para ver si avanza o está atascado, sin llenar el log.
+      if (p === 100 || Math.floor(p / 25) > Math.floor(this.lastLoadingPercent / 25)) {
+        logger.info(`Cargando WhatsApp: ${p}%`);
+      }
+      this.lastLoadingPercent = p;
     });
 
     client.on("ready", () => {
       if (client !== this.client) return;
+      this.clearAuthWatchdog();
+      this.authStuckCount = 0;
       this.readySince = new Date();
       this.lastError = null;
       this.reconnectAttempts = 0;
@@ -147,6 +167,39 @@ class WhatsAppClient {
       this.setStatus("disconnected");
       this.scheduleReconnect();
     });
+  }
+
+  /**
+   * whatsapp-web.js a veces se queda para siempre entre "authenticated" y "ready"
+   * (cambios en WhatsApp Web que rompen la inyección). Si pasa más de WA_AUTH_TIMEOUT_MS,
+   * se reinicia conservando la sesión. Tras WA_AUTH_MAX_RESTARTS intentos se para y lo indica.
+   */
+  private startAuthWatchdog(client: Client): void {
+    if (this.authWatchdog) return;
+    this.authWatchdog = setTimeout(() => {
+      this.authWatchdog = null;
+      if (client !== this.client || this.status !== "authenticating" || this.shuttingDown) return;
+      this.authStuckCount++;
+      const secs = Math.round(config.wa.authTimeoutMs / 1000);
+      if (this.authStuckCount <= config.wa.authMaxRestarts) {
+        this.lastError = `Atascado ${secs} s cargando tras autenticar; reinicio automático ${this.authStuckCount}/${config.wa.authMaxRestarts} conservando la sesión.`;
+        logger.warn(this.lastError);
+        void this.reconnect(false, true);
+      } else {
+        this.lastError =
+          `Sigue atascado cargando tras autenticar (${this.authStuckCount - 1} reinicios). ` +
+          "Prueba a actualizar whatsapp-web.js (npm update whatsapp-web.js && npm run build) " +
+          "o vincula de nuevo con reconnect_whatsapp resetSession=true (archiva la sesión actual).";
+        logger.error(this.lastError);
+        void this.destroyClient().then(() => this.setStatus("auth_stuck"));
+      }
+    }, config.wa.authTimeoutMs);
+    this.authWatchdog.unref();
+  }
+
+  private clearAuthWatchdog(): void {
+    if (this.authWatchdog) clearTimeout(this.authWatchdog);
+    this.authWatchdog = null;
   }
 
   private clearQr(): void {
@@ -216,13 +269,16 @@ class WhatsAppClient {
    * Reconexión manual (tool reconnect_whatsapp y get_whatsapp_qr).
    * resetSession=true borra la sesión guardada → obliga a escanear un QR nuevo.
    */
-  async reconnect(resetSession = false): Promise<void> {
+  async reconnect(resetSession = false, fromWatchdog = false): Promise<void> {
+    this.clearAuthWatchdog();
+    if (!fromWatchdog) this.authStuckCount = 0;
+    this.lastLoadingPercent = -1;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.reconnectAttempts = 0;
-    this.lastError = null;
+    if (!fromWatchdog) this.lastError = null;
     this.clearQr();
     await this.destroyClient();
     if (resetSession) {
@@ -284,6 +340,7 @@ class WhatsAppClient {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.clearAuthWatchdog();
     this.events.emit("status", "shutdown");
     await this.destroyClient();
   }
@@ -309,6 +366,8 @@ class WhatsAppClient {
         return `${this.lastError ?? ""} WhatsApp no está vinculado: usa la tool get_whatsapp_qr para generar un QR nuevo.`.trim();
       case "auth_failure":
         return `${this.lastError ?? "Sesión no válida."} Usa reconnect_whatsapp con resetSession=true y luego get_whatsapp_qr.`;
+      case "auth_stuck":
+        return this.lastError ?? "WhatsApp se quedó atascado cargando tras autenticar. Usa reconnect_whatsapp.";
       default:
         return `WhatsApp no está listo (estado: ${this.status}).${this.lastError ? ` Último error: ${this.lastError}` : ""} Si no se recupera, usa reconnect_whatsapp.`;
     }

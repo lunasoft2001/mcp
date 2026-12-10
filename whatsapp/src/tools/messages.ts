@@ -180,6 +180,7 @@ Estados posibles de WhatsApp:
   - disconnected: conexión perdida (reintenta solo)
   - logged_out: desvinculado desde el móvil (en pausa, hace falta QR nuevo)
   - auth_failure: fallo de autenticación
+  - auth_stuck: atascado cargando tras autenticar, tras varios reinicios automáticos
 
 Sin parámetros.`,
       inputSchema: {},
@@ -189,12 +190,13 @@ Sin parámetros.`,
       const status = whatsappClient.getStatus();
       const hints: Partial<Record<HealthStatus["whatsapp"], string>> = {
         initializing: "Arrancando Chrome y cargando la sesión. Reintenta en 10-20 s.",
-        authenticating: "Cargando chats. Reintenta en 10-20 s.",
+        authenticating: "Sesión aceptada, cargando WhatsApp (puede tardar 1-2 min con muchos chats). Si pasa de 2 min se reinicia solo.",
         qr_pending: "Hay que vincular el móvil: llama a get_whatsapp_qr y escanea el QR.",
         qr_expired: "El QR caducó sin escanearse. Llama a get_whatsapp_qr para generar uno nuevo.",
         disconnected: "Conexión perdida; el servidor reintenta solo. Si no se recupera, usa reconnect_whatsapp.",
         logged_out: "El dispositivo se desvinculó desde el móvil. Llama a get_whatsapp_qr para vincularlo de nuevo.",
         auth_failure: "Sesión corrupta: usa reconnect_whatsapp con resetSession=true y después get_whatsapp_qr.",
+        auth_stuck: "Se queda cargando tras autenticar. Prueba reconnect_whatsapp; si se repite, actualiza whatsapp-web.js o usa reconnect_whatsapp con resetSession=true (pide confirmación).",
       };
       const health: HealthStatus = {
         mcpServer: "ok",
