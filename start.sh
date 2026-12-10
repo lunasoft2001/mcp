@@ -11,24 +11,12 @@
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP="$DIR/whatsapp"
 
-# La carpeta de sesión se calcula igual que en el servidor (src/config/env.ts):
-#   1. WA_SESSION_PATH del entorno, si existe
-#   2. si no, WA_SESSION_PATH de whatsapp/.env
-#   3. si no, .wwebjs_auth
-# y una ruta relativa se resuelve respecto a whatsapp/, no al directorio actual.
-SESSION_PATH="${WA_SESSION_PATH:-}"
-if [ -z "$SESSION_PATH" ] && [ -f "$APP/.env" ]; then
-  SESSION_PATH="$(sed -n 's/^[[:space:]]*WA_SESSION_PATH[[:space:]]*=[[:space:]]*//p' "$APP/.env" | tail -n 1 \
-    | sed -e 's/[[:space:]]*#.*$//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
-fi
-SESSION_PATH="${SESSION_PATH:-.wwebjs_auth}"
-case "$SESSION_PATH" in
-  /*) SESSION_DIR="$SESSION_PATH" ;;
-  "~"/*) SESSION_DIR="$HOME/${SESSION_PATH#"~/"}" ;;
-  *) SESSION_DIR="$APP/$SESSION_PATH" ;;
-esac
-# Normalizar (quita ../) si la carpeta existe, para que coincida con la ruta que ve Chrome.
-[ -d "$SESSION_DIR" ] && SESSION_DIR="$(cd "$SESSION_DIR" && pwd)"
+# La carpeta de sesión se le pide al propio servidor (dist/config/env.js), que usa dotenv:
+# misma prioridad (entorno → whatsapp/.env → .wwebjs_auth), mismas comillas, comentarios,
+# espacios y rutas relativas a whatsapp/. Así start.sh nunca limpia una carpeta distinta.
+# Si aún no está compilado, se usa el valor por defecto.
+SESSION_DIR="$(cd "$APP" 2>/dev/null && node -e 'process.stdout.write(require("./dist/config/env.js").config.wa.sessionPath)' 2>/dev/null)"
+[ -n "$SESSION_DIR" ] || SESSION_DIR="$APP/.wwebjs_auth"
 
 pkill -f "$APP/dist/index.js" 2>/dev/null
 pkill -f "user-data-dir=$SESSION_DIR" 2>/dev/null
