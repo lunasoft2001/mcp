@@ -27,7 +27,7 @@ Error si WhatsApp no está autenticado.`,
         };
       } catch (err) {
         logger.error("list_whatsapp_groups error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -60,7 +60,7 @@ Error si WhatsApp no está autenticado.`,
         return { content: [{ type: "text", text: JSON.stringify(found, null, 2) }] };
       } catch (err) {
         logger.error("find_whatsapp_group error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -90,7 +90,7 @@ Error si el grupo no existe o WhatsApp no está autenticado.`,
         return { content: [{ type: "text", text: JSON.stringify(members, null, 2) }] };
       } catch (err) {
         logger.error("list_group_members error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -128,7 +128,7 @@ Error si no eres admin, el grupo no existe o WhatsApp no está autenticado.`,
         return { content: [{ type: "text", text: result }] };
       } catch (err) {
         logger.error("add_group_participant error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -163,7 +163,7 @@ Error si no eres admin, el grupo no existe o WhatsApp no está autenticado.`,
         return { content: [{ type: "text", text: result }] };
       } catch (err) {
         logger.error("remove_group_participant error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -192,7 +192,7 @@ Error si no eres admin, el grupo no existe o WhatsApp no está autenticado.`,
         return { content: [{ type: "text", text: link }] };
       } catch (err) {
         logger.error("get_group_invite_link error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );

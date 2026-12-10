@@ -3,6 +3,7 @@ import { z } from "zod";
 import { whatsappClient } from "../whatsapp/client.js";
 import { logger } from "../utils/logger.js";
 import type { HealthStatus } from "../types/index.js";
+import { QR_PNG_PATH } from "../config/env.js";
 
 /** Registra las tools de mensajes y healthcheck en el servidor MCP. */
 export function registerMessageTools(server: McpServer): void {
@@ -26,7 +27,7 @@ Error si el grupo no existe o WhatsApp no está autenticado.`,
       inputSchema: {
         groupId: z.string().endsWith("@g.us").describe("ID del grupo de destino"),
         message: z.string().min(1).max(4096).describe("Texto del mensaje"),
-        dryRun: z.boolean().optional().default(false).describe("Si true, muestra preview sin enviar. Usar siempre antes de enviar para confirmar con el usuario."),
+        dryRun: z.boolean().optional().default(true).describe("Por defecto true: solo muestra la preview. Llama de nuevo con dryRun=false, tras la confirmación del usuario, para enviar de verdad."),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
@@ -35,11 +36,11 @@ Error si el grupo no existe o WhatsApp no está autenticado.`,
         return { content: [{ type: "text", text: `📋 PREVIEW (no enviado) — confirma para enviar:\n\nDestino: ${groupId}\nMensaje:\n────────────────────\n${message}\n────────────────────` }] };
       }
       try {
-        await whatsappClient.sendMessage(groupId, message);
-        return { content: [{ type: "text", text: `Mensaje enviado al grupo ${groupId}.` }] };
+        const id = await whatsappClient.sendMessage(groupId, message);
+        return { content: [{ type: "text", text: `✅ Mensaje enviado al grupo ${groupId} (id ${id}).` }] };
       } catch (err) {
         logger.error("send_group_message error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -64,20 +65,28 @@ Error si el número no existe en WhatsApp o WhatsApp no está autenticado.`,
       inputSchema: {
         phoneNumber: z.string().min(6).describe("Número de teléfono del destinatario"),
         message: z.string().min(1).max(4096).describe("Texto del mensaje"),
-        dryRun: z.boolean().optional().default(false).describe("Si true, muestra preview sin enviar. Usar siempre antes de enviar para confirmar con el usuario."),
+        dryRun: z.boolean().optional().default(true).describe("Por defecto true: solo muestra la preview. Llama de nuevo con dryRun=false, tras la confirmación del usuario, para enviar de verdad."),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async ({ phoneNumber, message, dryRun }) => {
       if (dryRun) {
-        return { content: [{ type: "text", text: `📋 PREVIEW (no enviado) — confirma para enviar:\n\nDestinatario: ${phoneNumber}\nMensaje:\n────────────────────\n${message}\n────────────────────` }] };
+        // En la preview también comprobamos que el número existe en WhatsApp, para detectar
+        // un prefijo de país equivocado ANTES de que el usuario confirme.
+        let to: string;
+        try {
+          to = await whatsappClient.resolveWaId(phoneNumber);
+        } catch (err) {
+          return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+        }
+        return { content: [{ type: "text", text: `📋 PREVIEW (no enviado) — confirma para enviar:\n\nDestinatario: ${phoneNumber} → ${to}\nMensaje:\n────────────────────\n${message}\n────────────────────` }] };
       }
       try {
-        await whatsappClient.sendDirectMessage(phoneNumber, message);
-        return { content: [{ type: "text", text: `Mensaje enviado a ${phoneNumber}.` }] };
+        const { to, id } = await whatsappClient.sendDirectMessage(phoneNumber, message);
+        return { content: [{ type: "text", text: `✅ Mensaje enviado a ${to} (id ${id}).` }] };
       } catch (err) {
         logger.error("send_direct_message error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -108,7 +117,7 @@ isMe (true si lo envié yo), type (chat, image, video, etc.).`,
         return { content: [{ type: "text", text: JSON.stringify(messages, null, 2) }] };
       } catch (err) {
         logger.error("get_chat_messages error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -136,7 +145,7 @@ Error si el archivo no existe, el destino no existe, o WhatsApp no está autenti
         chatId: z.string().describe("ID del grupo o contacto destino (@g.us o @c.us)"),
         filePath: z.string().min(1).describe("Ruta absoluta al archivo a enviar"),
         caption: z.string().max(1024).optional().describe("Texto opcional que acompaña al archivo"),
-        dryRun: z.boolean().optional().default(false).describe("Si true, muestra preview sin enviar. Usar siempre antes de enviar para confirmar con el usuario."),
+        dryRun: z.boolean().optional().default(true).describe("Por defecto true: solo muestra la preview. Llama de nuevo con dryRun=false, tras la confirmación del usuario, para enviar de verdad."),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
@@ -145,11 +154,11 @@ Error si el archivo no existe, el destino no existe, o WhatsApp no está autenti
         return { content: [{ type: "text", text: `📋 PREVIEW (no enviado) — confirma para enviar:\n\nDestino: ${chatId}\nArchivo: ${filePath}${caption ? `\nCaption: ${caption}` : ""}` }] };
       }
       try {
-        await whatsappClient.sendMediaMessage(chatId, filePath, caption);
-        return { content: [{ type: "text", text: `Archivo enviado a ${chatId}: ${filePath}` }] };
+        const id = await whatsappClient.sendMediaMessage(chatId, filePath, caption);
+        return { content: [{ type: "text", text: `✅ Archivo enviado a ${chatId}: ${filePath} (id ${id})` }] };
       } catch (err) {
         logger.error("send_media_message error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );
@@ -165,9 +174,11 @@ Error si el archivo no existe, el destino no existe, o WhatsApp no está autenti
 Estados posibles de WhatsApp:
   - initializing: arrancando
   - qr_pending: esperando que escanees el QR
+  - qr_expired: el QR caducó sin escanearse (en pausa)
   - authenticating: QR escaneado, procesando sesión
   - ready: listo para operar
-  - disconnected: desconectado
+  - disconnected: conexión perdida (reintenta solo)
+  - logged_out: desvinculado desde el móvil (en pausa, hace falta QR nuevo)
   - auth_failure: fallo de autenticación
 
 Sin parámetros.`,
@@ -175,13 +186,107 @@ Sin parámetros.`,
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async () => {
+      const status = whatsappClient.getStatus();
+      const hints: Partial<Record<HealthStatus["whatsapp"], string>> = {
+        initializing: "Arrancando Chrome y cargando la sesión. Reintenta en 10-20 s.",
+        authenticating: "Cargando chats. Reintenta en 10-20 s.",
+        qr_pending: "Hay que vincular el móvil: llama a get_whatsapp_qr y escanea el QR.",
+        qr_expired: "El QR caducó sin escanearse. Llama a get_whatsapp_qr para generar uno nuevo.",
+        disconnected: "Conexión perdida; el servidor reintenta solo. Si no se recupera, usa reconnect_whatsapp.",
+        logged_out: "El dispositivo se desvinculó desde el móvil. Llama a get_whatsapp_qr para vincularlo de nuevo.",
+        auth_failure: "Sesión corrupta: usa reconnect_whatsapp con resetSession=true y después get_whatsapp_qr.",
+      };
       const health: HealthStatus = {
         mcpServer: "ok",
-        whatsapp: whatsappClient.getStatus(),
+        whatsapp: status,
         uptime: whatsappClient.getUptimeSeconds(),
         readySince: whatsappClient.getReadySince(),
+        me: whatsappClient.getMe(),
+        lastError: whatsappClient.getLastError(),
+        hint: hints[status],
       };
       return { content: [{ type: "text", text: JSON.stringify(health, null, 2) }] };
+    }
+  );
+
+  // ─── get_whatsapp_qr ───────────────────────────────────────────────────────
+  server.registerTool(
+    "get_whatsapp_qr",
+    {
+      title: "Obtener el QR para vincular WhatsApp",
+      description: `Devuelve el QR como imagen para vincular la cuenta
+(WhatsApp en el móvil → Dispositivos vinculados → Vincular un dispositivo).
+
+Si el servidor estaba en pausa (QR caducado, sesión cerrada desde el móvil), lo reactiva
+y espera a que aparezca un QR nuevo. El QR caduca en ~20 s: si el escaneo falla, vuelve a llamar.
+Si ya está vinculado, lo indica. Sin parámetros.`,
+      inputSchema: {},
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    async () => {
+      try {
+        const { status, png } = await whatsappClient.requestQr();
+        if (status === "ready") {
+          return { content: [{ type: "text", text: `WhatsApp ya está vinculado (${whatsappClient.getMe() ?? "?"}). No hace falta QR.` }] };
+        }
+        if (status === "authenticating") {
+          return { content: [{ type: "text", text: "La sesión guardada es válida y se está cargando; no hace falta QR. Comprueba healthcheck_whatsapp en unos segundos." }] };
+        }
+        if (!png) {
+          const err = whatsappClient.getLastError();
+          return {
+            content: [{ type: "text", text: `No se pudo obtener un QR (estado: ${status}).${err ? ` Último error: ${err}` : ""} Reintenta en unos segundos.` }],
+            isError: true,
+          };
+        }
+        return {
+          content: [
+            { type: "text", text: `Escanea este QR con WhatsApp (caduca en ~20 s; si falla, vuelve a llamar). Copia en: ${QR_PNG_PATH}` },
+            { type: "image", data: png, mimeType: "image/png" },
+          ],
+        };
+      } catch (err) {
+        logger.error("get_whatsapp_qr error", { err: String(err) });
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    }
+  );
+
+  // ─── reconnect_whatsapp ────────────────────────────────────────────────────
+  server.registerTool(
+    "reconnect_whatsapp",
+    {
+      title: "Reconectar WhatsApp",
+      description: `Fuerza la reconexión: cierra el navegador interno y vuelve a arrancar con la sesión guardada.
+Úsala cuando healthcheck_whatsapp muestre "disconnected" mucho tiempo o algo se quede colgado.
+
+Args:
+  - resetSession: si true, BORRA la sesión guardada y obliga a vincular de nuevo con un QR.
+    Solo para "auth_failure" o una sesión que no carga. Pide confirmación al usuario antes.
+
+Devuelve el estado tras la reconexión (espera hasta ~45 s).`,
+      inputSchema: {
+        resetSession: z.boolean().optional().default(false).describe("true = borrar la sesión y vincular de nuevo con QR"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    async ({ resetSession }) => {
+      try {
+        await whatsappClient.reconnect(resetSession);
+        const { status } = await whatsappClient.requestQr();
+        const next =
+          status === "ready"
+            ? `✅ Conectado como ${whatsappClient.getMe() ?? "?"}.`
+            : status === "qr_pending"
+              ? "Hace falta vincular: llama a get_whatsapp_qr."
+              : status === "authenticating"
+                ? "Sesión válida, cargando chats. Comprueba healthcheck_whatsapp en unos segundos."
+                : `Estado: ${status}. ${whatsappClient.getLastError() ?? ""}`;
+        return { content: [{ type: "text", text: `Reconexión lanzada${resetSession ? " (sesión borrada)" : ""}. ${next}` }] };
+      } catch (err) {
+        logger.error("reconnect_whatsapp error", { err: String(err) });
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
     }
   );
 }

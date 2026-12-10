@@ -35,9 +35,11 @@ export interface ParticipantOperationResult extends OperationResult {
 export type WhatsAppStatus =
   | "initializing"
   | "qr_pending"     // Esperando escaneo de QR
+  | "qr_expired"     // Nadie escaneó el QR: en pausa hasta get_whatsapp_qr
   | "authenticating" // QR escaneado, autenticando
   | "ready"          // Listo para operar
-  | "disconnected"
+  | "disconnected"   // Conexión perdida; se reintenta solo
+  | "logged_out"     // Dispositivo desvinculado desde el móvil; hace falta QR nuevo
   | "auth_failure";
 
 export interface HealthStatus {
@@ -45,4 +47,7 @@ export interface HealthStatus {
   whatsapp: WhatsAppStatus;
   uptime: number;        // Segundos desde arranque
   readySince: string | null; // ISO timestamp de cuando quedó listo
+  me: string | null;         // Número vinculado (si está listo)
+  lastError: string | null;  // Último error de conexión, para diagnosticar
+  hint?: string;             // Qué hacer a continuación
 }

@@ -1,261 +1,467 @@
+import fs from "node:fs";
+import { EventEmitter } from "node:events";
+import path from "node:path";
 import { Client, LocalAuth, MessageMedia } from "whatsapp-web.js";
-import qrcode from "qrcode-terminal";
-import { config } from "../config/env.js";
+import qrcodeTerminal from "qrcode-terminal";
+import QRCode from "qrcode";
+import { config, QR_PNG_PATH } from "../config/env.js";
 import { logger } from "../utils/logger.js";
 import type { WhatsAppStatus, GroupInfo, GroupMember, ContactInfo } from "../types/index.js";
 
 const startTime = Date.now();
 
+/** Reintentos tras una desconexión: 5s, 10s, 20s… hasta 2 min. */
+const RECONNECT_BASE_MS = 5_000;
+const RECONNECT_MAX_MS = 120_000;
+
+type GroupChatLike = {
+  isGroup: boolean;
+  participants?: Array<{ id: { _serialized: string; user: string }; isAdmin: boolean; isSuperAdmin?: boolean }>;
+  addParticipants: (ids: string[]) => Promise<
+    Record<string, { code: number; message: string; isInviteV4Sent?: boolean }> | string
+  >;
+  removeParticipants: (ids: string[]) => Promise<unknown>;
+  getInviteCode: () => Promise<string>;
+};
+
+/** Estados en los que NO se reintenta solo: hace falta que el usuario actúe (QR o reconnect_whatsapp). */
+const PAUSED_STATES: WhatsAppStatus[] = ["qr_expired", "logged_out", "auth_failure"];
+
 class WhatsAppClient {
-  private client: Client;
+  private client: Client | null = null;
   private status: WhatsAppStatus = "initializing";
   private readySince: Date | null = null;
+  private lastError: string | null = null;
+  private lastQr: string | null = null;
+  private qrCount = 0;
+  private reconnectAttempts = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private starting = false;
+  private shuttingDown = false;
+  // Avisa de cada cambio de estado (lo usan waitUntilReady y requestQr).
+  private events = new EventEmitter();
 
-  // Promesa que se resuelve cuando el cliente está listo.
-  // Las tools esperan a que se resuelva antes de operar.
-  private readyPromise: Promise<void>;
-  private resolveReady!: () => void;
-  private rejectReady!: (err: Error) => void;
+  private setStatus(status: WhatsAppStatus): void {
+    this.status = status;
+    this.events.emit("status", status);
+  }
 
-  constructor() {
-    this.readyPromise = new Promise((resolve, reject) => {
-      this.resolveReady = resolve;
-      this.rejectReady = reject;
-    });
-
-    this.client = new Client({
+  private createClient(): Client {
+    fs.mkdirSync(config.wa.sessionPath, { recursive: true });
+    const client = new Client({
       authStrategy: new LocalAuth({
         clientId: config.wa.sessionName,
         dataPath: config.wa.sessionPath,
       }),
+      // WhatsApp renueva el QR cada ~20 s indefinidamente. Con este límite, si nadie lo
+      // escanea, el cliente se detiene (estado qr_expired) en vez de quedarse en bucle.
+      qrMaxRetries: config.wa.qrMaxRetries,
       puppeteer: {
-        // Sin interfaz gráfica — necesario en servidor / terminal
-        args: ["--no-sandbox", "--disable-setuid-sandbox"],
+        headless: true,
+        executablePath: config.wa.chromePath,
+        args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
       },
     });
-
-    this.registerEvents();
+    this.registerEvents(client);
+    return client;
   }
 
-  private registerEvents(): void {
-    this.client.on("qr", (qr) => {
-      this.status = "qr_pending";
-      logger.info("Escanea este QR con WhatsApp para autenticar:");
-      // Muestra el QR en stderr — NO en stdout, que es el canal stdio del protocolo MCP
-      qrcode.generate(qr, { small: true }, (qrString) => {
-        process.stderr.write(qrString + "\n");
-      });
+  private registerEvents(client: Client): void {
+    client.on("qr", (qr) => {
+      if (client !== this.client) return; // evento de un cliente antiguo
+      this.lastQr = qr;
+      this.qrCount++;
+      // El PNG se sobrescribe en silencio con cada renovación.
+      QRCode.toFile(QR_PNG_PATH, qr, { width: 400, margin: 2 }).catch((err) =>
+        logger.warn("No se pudo guardar el QR como PNG.", { err: String(err) })
+      );
+      if (this.qrCount === 1) {
+        // Una sola línea de log por emparejamiento, no un QR nuevo cada 20 s.
+        logger.info(
+          `Hace falta vincular WhatsApp. Usa la tool get_whatsapp_qr (o abre ${QR_PNG_PATH}). ` +
+            `El QR se renueva ${config.wa.qrMaxRetries} veces y después se detiene.`
+        );
+      }
+      if (config.wa.qrTerminal) {
+        // Opcional (WA_QR_TERMINAL=1): QR en ASCII por stderr. Nunca en stdout: es el canal MCP.
+        qrcodeTerminal.generate(qr, { small: true }, (q) => process.stderr.write(q + "\n"));
+      }
+      this.setStatus("qr_pending");
     });
 
-    this.client.on("authenticated", () => {
-      this.status = "authenticating";
-      logger.info("QR escaneado. Autenticando sesión...");
+    client.on("authenticated", () => {
+      if (client !== this.client) return;
+      this.clearQr();
+      logger.info("QR aceptado. Cargando sesión...");
+      this.setStatus("authenticating");
     });
 
-    this.client.on("ready", () => {
-      this.status = "ready";
+    client.on("ready", () => {
+      if (client !== this.client) return;
       this.readySince = new Date();
-      logger.info("WhatsApp listo.", { session: config.wa.sessionName });
-      this.resolveReady();
+      this.lastError = null;
+      this.reconnectAttempts = 0;
+      logger.info("WhatsApp listo.", { session: config.wa.sessionName, user: client.info?.wid?.user });
+      this.setStatus("ready");
     });
 
-    this.client.on("auth_failure", (msg) => {
-      this.status = "auth_failure";
-      logger.error("Fallo de autenticación WhatsApp.", { msg });
-      this.rejectReady(new Error(`Auth failure: ${msg}`));
+    client.on("auth_failure", (msg) => {
+      if (client !== this.client) return;
+      this.lastError = `Fallo de autenticación: ${msg}`;
+      logger.error("Fallo de autenticación. Usa reconnect_whatsapp con resetSession=true para vincular de nuevo.", { msg });
+      this.setStatus("auth_failure");
     });
 
-    this.client.on("disconnected", (reason) => {
-      this.status = "disconnected";
-      logger.warn("WhatsApp desconectado.", { reason });
+    client.on("disconnected", (reason) => {
+      if (client !== this.client) return;
+      this.readySince = null;
+      const r = String(reason);
+      if (r === "Max qrcode retries reached") {
+        // Nadie escaneó el QR: paramos y esperamos a que el usuario lo pida.
+        // whatsapp-web.js ya destruye el cliente él mismo tras este evento.
+        this.client = null;
+        this.clearQr();
+        this.lastError = "El QR caducó sin escanearse.";
+        logger.info("QR caducado sin escanear. En pausa hasta que se llame a get_whatsapp_qr.");
+        this.setStatus("qr_expired");
+        return;
+      }
+      if (r === "LOGOUT") {
+        // Dispositivo desvinculado desde el móvil (la librería borra la sesión).
+        // No reconectamos solos: eso volvería a generar QR sin que nadie los mire.
+        this.lastError = "Sesión cerrada desde el móvil.";
+        logger.warn("Sesión cerrada desde el móvil. En pausa hasta que se llame a get_whatsapp_qr.");
+        this.setStatus("logged_out");
+        void this.destroyClient();
+        return;
+      }
+      // Caída de red, conflicto, etc.: la sesión sigue siendo válida → reconectar solo.
+      this.lastError = `Desconectado: ${r}`;
+      logger.warn("WhatsApp desconectado.", { reason: r });
+      this.setStatus("disconnected");
+      this.scheduleReconnect();
     });
   }
 
-  /** Inicializa el cliente. Llama a esto una sola vez al arrancar. */
+  private clearQr(): void {
+    this.lastQr = null;
+    fs.rm(QR_PNG_PATH, { force: true }, () => undefined);
+  }
+
+  /** Arranca el cliente. Si falla (Chrome bloqueado, red…), reintenta con espera creciente. */
   async initialize(): Promise<void> {
-    logger.info("Inicializando cliente WhatsApp...");
-    await this.client.initialize();
+    if (this.shuttingDown || this.starting || this.client) return;
+    this.starting = true;
+    this.qrCount = 0;
+    this.setStatus("initializing");
+    logger.info("Inicializando cliente WhatsApp...", { sessionPath: config.wa.sessionPath });
+    const client = this.createClient();
+    this.client = client;
+    try {
+      await client.initialize();
+    } catch (err) {
+      if (client === this.client && this.status !== "qr_expired") {
+        this.lastError = explainInitError(err);
+        logger.error("No se pudo iniciar WhatsApp.", { err: this.lastError });
+        await this.destroyClient();
+        this.setStatus("disconnected");
+        this.scheduleReconnect();
+      }
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.shuttingDown || this.reconnectTimer) return;
+    const delay = Math.min(RECONNECT_BASE_MS * 2 ** this.reconnectAttempts, RECONNECT_MAX_MS);
+    this.reconnectAttempts++;
+    logger.info(`Reintentando conexión en ${Math.round(delay / 1000)}s (intento ${this.reconnectAttempts}).`);
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      await this.destroyClient();
+      await this.initialize();
+    }, delay);
+    this.reconnectTimer.unref();
   }
 
   /**
-   * Espera a que WhatsApp esté listo. Si tarda más de WA_READY_TIMEOUT_MS, rechaza.
-   * Llama antes de cualquier operación que requiera conexión activa.
+   * Reconexión manual (tool reconnect_whatsapp y get_whatsapp_qr).
+   * resetSession=true borra la sesión guardada → obliga a escanear un QR nuevo.
    */
-  async waitUntilReady(): Promise<void> {
-    if (this.status === "ready") return;
+  async reconnect(resetSession = false): Promise<void> {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempts = 0;
+    this.lastError = null;
+    this.clearQr();
+    await this.destroyClient();
+    if (resetSession) {
+      const dir = path.join(config.wa.sessionPath, `session-${config.wa.sessionName}`);
+      await fs.promises.rm(dir, { recursive: true, force: true });
+      logger.info("Sesión borrada.", { dir });
+    }
+    void this.initialize();
+  }
 
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(
-        () => reject(new Error(`WhatsApp no está listo tras ${config.wa.readyTimeoutMs}ms. Estado actual: ${this.status}`)),
-        config.wa.readyTimeoutMs
-      )
-    );
+  /**
+   * Devuelve el QR para vincular, arrancando el cliente si estaba en pausa.
+   * Espera como mucho timeoutMs a que llegue el QR (o a que se conecte sin QR).
+   */
+  async requestQr(timeoutMs = 45_000): Promise<{ status: WhatsAppStatus; png: string | null }> {
+    if (this.status === "ready") return { status: "ready", png: null };
+    if (PAUSED_STATES.includes(this.status) || (this.status === "disconnected" && !this.starting)) {
+      await this.reconnect(this.status === "auth_failure");
+    }
+    if (!this.lastQr) {
+      await this.waitForStatus(["qr_pending", "ready", "authenticating", ...PAUSED_STATES], timeoutMs);
+    }
+    return { status: this.status, png: await this.getQrPngBase64() };
+  }
 
-    await Promise.race([this.readyPromise, timeout]);
+  /** Espera a que el estado sea uno de los indicados (o vence el tiempo, sin error). */
+  private waitForStatus(targets: WhatsAppStatus[], timeoutMs: number): Promise<void> {
+    if (targets.includes(this.status)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onStatus = (st: WhatsAppStatus) => {
+        if (targets.includes(st)) done();
+      };
+      const done = () => {
+        clearTimeout(timer);
+        this.events.off("status", onStatus);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      this.events.on("status", onStatus);
+    });
+  }
+
+  private async destroyClient(): Promise<void> {
+    const c = this.client;
+    this.client = null;
+    if (!c) return;
+    try {
+      await c.destroy();
+    } catch (err) {
+      logger.debug("Error cerrando el cliente anterior (ignorado).", { err: String(err) });
+    }
+  }
+
+  /** Cierra Chrome limpiamente. Sin esto quedan procesos Chrome huérfanos que bloquean la sesión. */
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.events.emit("status", "shutdown");
+    await this.destroyClient();
+  }
+
+  /** Espera a que WhatsApp esté listo, con un mensaje de error útil si no lo está. */
+  async waitUntilReady(): Promise<Client> {
+    if (this.status === "ready" && this.client) return this.client;
+    // Sin vincular o en pausa: fallar al momento con instrucciones, no esperar el timeout.
+    if (this.status === "qr_pending" || PAUSED_STATES.includes(this.status)) {
+      throw new Error(this.notReadyMessage());
+    }
+    await this.waitForStatus(["ready", "qr_pending", ...PAUSED_STATES], config.wa.readyTimeoutMs);
+    if (this.status !== "ready" || !this.client) throw new Error(this.notReadyMessage());
+    return this.client;
+  }
+
+  private notReadyMessage(): string {
+    switch (this.status) {
+      case "qr_pending":
+        return "WhatsApp no está vinculado. Usa la tool get_whatsapp_qr y escanea el QR.";
+      case "qr_expired":
+      case "logged_out":
+        return `${this.lastError ?? ""} WhatsApp no está vinculado: usa la tool get_whatsapp_qr para generar un QR nuevo.`.trim();
+      case "auth_failure":
+        return `${this.lastError ?? "Sesión no válida."} Usa reconnect_whatsapp con resetSession=true y luego get_whatsapp_qr.`;
+      default:
+        return `WhatsApp no está listo (estado: ${this.status}).${this.lastError ? ` Último error: ${this.lastError}` : ""} Si no se recupera, usa reconnect_whatsapp.`;
+    }
   }
 
   getStatus(): WhatsAppStatus {
     return this.status;
   }
-
+  getLastError(): string | null {
+    return this.lastError;
+  }
   getReadySince(): string | null {
     return this.readySince?.toISOString() ?? null;
   }
-
   getUptimeSeconds(): number {
     return Math.floor((Date.now() - startTime) / 1000);
+  }
+  getMe(): string | null {
+    return this.status === "ready" ? (this.client?.info?.wid?.user ?? null) : null;
+  }
+
+  /** Devuelve el QR pendiente como PNG en base64, o null si no hay QR pendiente. */
+  async getQrPngBase64(): Promise<string | null> {
+    if (!this.lastQr) return null;
+    const dataUrl = await QRCode.toDataURL(this.lastQr, { width: 400, margin: 2 });
+    return dataUrl.replace(/^data:image\/png;base64,/, "");
   }
 
   // ─── Grupos ─────────────────────────────────────────────────────────────────
 
+  private async getGroupChat(groupId: string): Promise<GroupChatLike> {
+    const client = await this.waitUntilReady();
+    validateGroupId(groupId);
+    const chat = (await client.getChatById(groupId)) as unknown as GroupChatLike;
+    if (!chat?.isGroup) throw new Error(`El ID ${groupId} no corresponde a un grupo.`);
+    return chat;
+  }
+
   async getGroups(): Promise<GroupInfo[]> {
-    await this.waitUntilReady();
-    const chats = await this.client.getChats();
+    const client = await this.waitUntilReady();
+    const chats = await client.getChats();
     return chats
       .filter((c) => c.isGroup)
       .map((c) => ({
         id: c.id._serialized,
         name: c.name,
-        participantCount: (c as unknown as { participants?: unknown[] }).participants?.length ?? 0,
+        participantCount: (c as unknown as GroupChatLike).participants?.length ?? 0,
       }));
   }
 
-  async getGroupById(groupId: string): Promise<GroupInfo & { raw: unknown }> {
-    await this.waitUntilReady();
-    validateGroupId(groupId);
-    const chat = await this.client.getChatById(groupId);
-    if (!chat.isGroup) throw new Error(`El ID ${groupId} no corresponde a un grupo.`);
-    return {
-      id: chat.id._serialized,
-      name: chat.name,
-      participantCount: (chat as unknown as { participants?: unknown[] }).participants?.length ?? 0,
-      raw: chat,
-    };
-  }
-
   async getGroupMembers(groupId: string): Promise<GroupMember[]> {
-    await this.waitUntilReady();
-    validateGroupId(groupId);
-    const chat = await this.client.getChatById(groupId);
-    if (!chat.isGroup) throw new Error(`El ID ${groupId} no corresponde a un grupo.`);
-    // El tipo GroupChat tiene participants
-    const groupChat = chat as unknown as {
-      participants: Array<{ id: { _serialized: string; user: string }; isAdmin: boolean }>;
-    };
-    return groupChat.participants.map((p) => ({
-      id: p.id._serialized,
-      number: p.id.user,
-      name: null, // whatsapp-web.js no expone nombre en participants directamente
-      isAdmin: p.isAdmin,
-    }));
+    const chat = await this.getGroupChat(groupId);
+    const client = await this.waitUntilReady();
+    const participants = chat.participants ?? [];
+    // Resolver nombres de la agenda (en paralelo; si un contacto falla, se deja sin nombre).
+    return Promise.all(
+      participants.map(async (p) => {
+        let name: string | null = null;
+        try {
+          const contact = await client.getContactById(p.id._serialized);
+          name = contact.name ?? contact.pushname ?? null;
+        } catch {
+          /* sin nombre */
+        }
+        return { id: p.id._serialized, number: p.id.user, name, isAdmin: p.isAdmin || !!p.isSuperAdmin };
+      })
+    );
   }
 
   async addParticipant(groupId: string, phoneNumber: string): Promise<string> {
-    await this.waitUntilReady();
-    validateGroupId(groupId);
-    const waId = normalizePhoneToWaId(phoneNumber);
-    const chat = await this.client.getChatById(groupId);
-    if (!chat.isGroup) throw new Error(`El ID ${groupId} no corresponde a un grupo.`);
-    const groupChat = chat as unknown as {
-      addParticipants: (ids: string[]) => Promise<Record<string, { code: number; message: string; invite_code?: string }>>;
-    };
-    const result = await groupChat.addParticipants([waId]);
+    const chat = await this.getGroupChat(groupId);
+    const waId = await this.resolveWaId(phoneNumber);
+    const result = await chat.addParticipants([waId]);
+    if (typeof result === "string") return `Resultado: ${result}`;
     const entry = result[waId];
     if (!entry) return `Participante ${waId} procesado (sin respuesta detallada).`;
     if (entry.code === 200) return `Participante ${waId} añadido correctamente.`;
     if (entry.code === 403) {
-      // El grupo puede requerir link de invitación
-      const inviteCode = entry.invite_code;
-      const extra = inviteCode ? ` Enlace de invitación: https://chat.whatsapp.com/${inviteCode}` : "";
-      return `No se pudo añadir ${waId} directamente (privacidad del contacto).${extra}`;
+      return entry.isInviteV4Sent
+        ? `${waId} no permite que le añadan directamente; WhatsApp le ha enviado una invitación privada.`
+        : `${waId} no permite que le añadan directamente. Envíale el enlace de get_group_invite_link.`;
     }
+    if (entry.code === 409) return `${waId} ya es miembro del grupo.`;
     return `Resultado para ${waId}: código ${entry.code} — ${entry.message}`;
   }
 
   async removeParticipant(groupId: string, phoneNumber: string): Promise<string> {
-    // OPERACIÓN DESTRUCTIVA: elimina a un participante del grupo.
-    // Requiere que el número autenticado sea administrador del grupo.
-    await this.waitUntilReady();
-    validateGroupId(groupId);
+    // OPERACIÓN DESTRUCTIVA. Requiere que la cuenta vinculada sea administradora del grupo.
+    const chat = await this.getGroupChat(groupId);
     const waId = normalizePhoneToWaId(phoneNumber);
-    const chat = await this.client.getChatById(groupId);
-    if (!chat.isGroup) throw new Error(`El ID ${groupId} no corresponde a un grupo.`);
-    const groupChat = chat as unknown as {
-      removeParticipants: (ids: string[]) => Promise<void>;
-    };
-    await groupChat.removeParticipants([waId]);
+    const isMember = chat.participants?.some((p) => p.id._serialized === waId);
+    if (chat.participants && !isMember) throw new Error(`${waId} no es miembro de este grupo.`);
+    await chat.removeParticipants([waId]);
     return `Participante ${waId} eliminado del grupo.`;
   }
 
   async getInviteLink(groupId: string): Promise<string> {
-    await this.waitUntilReady();
-    validateGroupId(groupId);
-    const chat = await this.client.getChatById(groupId);
-    if (!chat.isGroup) throw new Error(`El ID ${groupId} no corresponde a un grupo.`);
-    const groupChat = chat as unknown as { getInviteCode: () => Promise<string> };
-    const code = await groupChat.getInviteCode();
+    const chat = await this.getGroupChat(groupId);
+    const code = await chat.getInviteCode();
     return `https://chat.whatsapp.com/${code}`;
   }
 
   // ─── Mensajes ────────────────────────────────────────────────────────────────
 
-  async sendMessage(chatId: string, message: string): Promise<void> {
-    await this.waitUntilReady();
-    await this.client.sendMessage(chatId, message);
-  }
-
-  async sendDirectMessage(phoneNumber: string, message: string): Promise<void> {
-    await this.waitUntilReady();
+  /**
+   * Convierte un número a su ID real de WhatsApp comprobando que existe.
+   * getNumberId() es lo que recomienda whatsapp-web.js: enviar a un número que no
+   * tiene WhatsApp, o con el formato mal, falla sin un error claro.
+   */
+  async resolveWaId(phoneNumber: string): Promise<string> {
+    const client = await this.waitUntilReady();
     const waId = normalizePhoneToWaId(phoneNumber);
-    await this.client.sendMessage(waId, message);
+    const numberId = await client.getNumberId(waId.replace("@c.us", ""));
+    if (!numberId) {
+      throw new Error(
+        `El número ${waId.replace("@c.us", "")} no tiene WhatsApp. Revisa el prefijo de país (DEFAULT_COUNTRY_CODE=${config.defaultCountryCode}).`
+      );
+    }
+    return numberId._serialized;
   }
 
-  async sendMediaMessage(chatId: string, filePath: string, caption?: string): Promise<void> {
-    await this.waitUntilReady();
-    // Validar path: no permitir traversal ni rutas claramente peligrosas
-    if (filePath.includes("..")) {
-      throw new Error("filePath no puede contener '..' (path traversal no permitido).");
-    }
-    if (!filePath.startsWith("/")) {
-      throw new Error("filePath debe ser una ruta absoluta.");
-    }
-    const media = MessageMedia.fromFilePath(filePath);
-    // sendMediaAsDocument=true es necesario para PDFs y archivos no-imagen;
-    // sin este flag whatsapp-web.js falla al enviar documentos.
-    const isImage = /\.(jpe?g|png|gif|webp|bmp)$/i.test(filePath);
-    await this.client.sendMessage(chatId, media, { caption, sendMediaAsDocument: !isImage });
+  async sendMessage(chatId: string, message: string): Promise<string> {
+    const client = await this.waitUntilReady();
+    validateChatId(chatId);
+    const sent = await client.sendMessage(chatId, message);
+    return sent.id._serialized;
+  }
+
+  async sendDirectMessage(phoneNumber: string, message: string): Promise<{ to: string; id: string }> {
+    const client = await this.waitUntilReady();
+    const to = await this.resolveWaId(phoneNumber);
+    const sent = await client.sendMessage(to, message);
+    return { to, id: sent.id._serialized };
+  }
+
+  async sendMediaMessage(chatId: string, filePath: string, caption?: string): Promise<string> {
+    const client = await this.waitUntilReady();
+    validateChatId(chatId);
+    const absPath = checkFile(filePath);
+    const media = MessageMedia.fromFilePath(absPath);
+    // Las imágenes se envían como foto; el resto (PDF, VCF, docx…) como documento.
+    const isImage = /\.(jpe?g|png|gif|webp)$/i.test(absPath);
+    const sent = await client.sendMessage(chatId, media, { caption, sendMediaAsDocument: !isImage });
+    return sent.id._serialized;
   }
 
   async fetchMessages(
     chatId: string,
     limit: number
-  ): Promise<Array<{ id: string; from: string; body: string; timestamp: number; isMe: boolean; type: string }>> {
-    await this.waitUntilReady();
-    const chat = await this.client.getChatById(chatId);
+  ): Promise<
+    Array<{ id: string; from: string; author: string | null; body: string; timestamp: string; isMe: boolean; type: string; hasMedia: boolean }>
+  > {
+    const client = await this.waitUntilReady();
+    validateChatId(chatId);
+    const chat = await client.getChatById(chatId);
     const messages = await chat.fetchMessages({ limit });
     return messages.map((m) => ({
       id: m.id._serialized,
       from: m.from,
+      author: m.author ?? null, // en grupos: quién lo escribió
       body: m.body,
-      timestamp: m.timestamp,
+      timestamp: new Date(m.timestamp * 1000).toISOString(),
       isMe: m.fromMe,
       type: m.type,
+      hasMedia: m.hasMedia,
     }));
   }
 
   // ─── Contactos ───────────────────────────────────────────────────────────────
 
   async findContacts(search: string): Promise<ContactInfo[]> {
-    await this.waitUntilReady();
-    const contacts = await this.client.getContacts();
-    const q = search.toLowerCase();
+    const client = await this.waitUntilReady();
+    const contacts = await client.getContacts();
+    const q = fold(search);
+    const qDigits = search.replace(/\D/g, "");
     return contacts
+      .filter((c) => c.id.server === "c.us")
       .filter((c) => {
-        const name = (c.name ?? c.pushname ?? "").toLowerCase();
-        const number = c.number?.toLowerCase() ?? "";
-        return name.includes(q) || number.includes(q);
+        const names = fold(`${c.name ?? ""} ${c.pushname ?? ""} ${c.shortName ?? ""}`);
+        const byDigits = qDigits.length >= 4 && (c.number ?? "").includes(qDigits);
+        return names.includes(q) || byDigits;
       })
-      .slice(0, 50) // Limitar resultados
+      .sort((a, b) => Number(b.isMyContact) - Number(a.isMyContact))
+      .slice(0, 50)
       .map((c) => ({
         id: c.id._serialized,
         number: c.number ?? "",
@@ -266,47 +472,88 @@ class WhatsAppClient {
   }
 }
 
-// ─── Helpers de validación ───────────────────────────────────────────────────
+// ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/** Valida que el groupId tenga formato WhatsApp válido: XXXXXXXXX@g.us */
+/** Minúsculas y sin acentos, para que "jose" encuentre "José". */
+function fold(s: string): string {
+  return s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+}
+
 function validateGroupId(groupId: string): void {
   if (!groupId.endsWith("@g.us")) {
+    throw new Error(`ID de grupo inválido: "${groupId}". Debe terminar en @g.us. Usa list_whatsapp_groups.`);
+  }
+}
+
+function validateChatId(chatId: string): void {
+  if (!/@(c|g)\.us$|@lid$/.test(chatId)) {
     throw new Error(
-      `ID de grupo inválido: "${groupId}". Debe terminar en @g.us. Usa list_whatsapp_groups para obtener IDs válidos.`
+      `ID de chat inválido: "${chatId}". Debe terminar en @c.us (contacto) o @g.us (grupo). Usa find_whatsapp_contact o list_whatsapp_groups.`
     );
   }
+}
+
+function checkFile(filePath: string): string {
+  if (!path.isAbsolute(filePath)) throw new Error(`filePath debe ser una ruta absoluta: "${filePath}"`);
+  const abs = path.resolve(filePath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(abs);
+  } catch {
+    throw new Error(`El archivo no existe: ${abs}`);
+  }
+  if (!stat.isFile()) throw new Error(`No es un archivo: ${abs}`);
+  // Límite de WhatsApp para documentos: 2 GB; whatsapp-web.js lo carga entero en memoria.
+  if (stat.size > 100 * 1024 * 1024) throw new Error(`Archivo demasiado grande (${Math.round(stat.size / 1e6)} MB). Máximo 100 MB.`);
+  return abs;
+}
+
+function explainInitError(err: unknown): string {
+  const msg = String(err instanceof Error ? err.message : err);
+  if (/already running|SingletonLock|userDataDir/i.test(msg)) {
+    return `${msg} — Hay otro Chrome usando la misma sesión (otra ventana de VS Code, authenticate.mjs o un proceso huérfano). Ciérralo o ejecuta start.sh, que lo limpia.`;
+  }
+  if (/Could not find Chrome|Browser was not found|executablePath/i.test(msg)) {
+    return `${msg} — Falta Chrome. Ejecuta "npx puppeteer browsers install chrome" o define WA_CHROME_PATH.`;
+  }
+  return msg;
 }
 
 /**
- * Normaliza un número de teléfono al formato WA: {countryCode}{number}@c.us
- * Acepta: +43600111222, 43600111222, 600111222 (con DEFAULT_COUNTRY_CODE como fallback)
+ * Normaliza un número de teléfono al formato WA: {códigoPaís}{número}@c.us
+ *
+ *   +43 699 1234567  → 436991234567    (internacional con +)
+ *   0043 699 1234567 → 436991234567    (internacional con 00)
+ *   0699 1234567     → 43 + 6991234567 (local con 0 → DEFAULT_COUNTRY_CODE)
+ *   34619880445      → 34619880445     (ya lleva código de país)
+ *   619880445        → 34619880445 si DEFAULT_COUNTRY_CODE=34 (local sin 0, ≤ 9 dígitos)
+ *
+ * Si ya viene como ID (…@c.us) se devuelve tal cual.
  */
 export function normalizePhoneToWaId(phone: string): string {
-  // Quitar espacios, guiones, paréntesis
-  let clean = phone.replace(/[\s\-().]/g, "");
+  const trimmed = phone.trim();
+  if (/^\d+@c\.us$/.test(trimmed)) return trimmed;
 
+  let clean = trimmed.replace(/[\s\-().\/]/g, "");
   if (!/^\+?\d+$/.test(clean)) {
-    throw new Error(
-      `Número de teléfono inválido: "${phone}". Solo se aceptan dígitos, espacios, guiones y un + inicial.`
-    );
+    throw new Error(`Número de teléfono inválido: "${phone}". Solo dígitos, espacios, guiones y un + inicial.`);
   }
 
-  // Quitar + inicial si hay
-  clean = clean.replace(/^\+/, "");
-
-  // Reglas de normalización:
-  // 1. Si empieza con 0 → número local (p.ej. 0699... austria) → quitar 0 y añadir código de país
-  // 2. Si ya empieza con el código de país configurado → no tocar
-  // 3. Si no empieza por 0 ni por el código de país → asumir que ya lleva otro código de país (ej. 34... españa)
-  if (clean.startsWith("0")) {
-    clean = clean.replace(/^0+/, "");
-    clean = `${config.defaultCountryCode}${clean}`;
-  } else if (!clean.startsWith(config.defaultCountryCode)) {
-    // Ya tiene código de país propio (ej: 34, 1, 49...) — no modificar
+  if (clean.startsWith("+")) {
+    clean = clean.slice(1);
+  } else if (clean.startsWith("00")) {
+    clean = clean.slice(2); // prefijo internacional europeo
+  } else if (clean.startsWith("0")) {
+    clean = config.defaultCountryCode + clean.replace(/^0+/, ""); // número local con 0
+  } else if (clean.length <= 9) {
+    // Demasiado corto para llevar código de país (p.ej. móvil español 6xxxxxxxx).
+    clean = config.defaultCountryCode + clean;
   }
 
+  if (clean.length < 8 || clean.length > 15) {
+    throw new Error(`Número de teléfono inválido tras normalizar: "${clean}" (debe tener entre 8 y 15 dígitos).`);
+  }
   return `${clean}@c.us`;
 }
 
-// Singleton exportado
 export const whatsappClient = new WhatsAppClient();

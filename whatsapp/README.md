@@ -50,11 +50,14 @@ cp .env.example .env
 
 | Variable | Descripción | Por defecto |
 |---|---|---|
-| `DEFAULT_COUNTRY_CODE` | Prefijo de país para normalizar números sin código | `34` (España) |
+| `DEFAULT_COUNTRY_CODE` | Prefijo de país para números locales (`0…` o ≤ 9 dígitos) | `43` (en `.env.example`: `34`) |
 | `LOG_LEVEL` | Nivel de log: `debug`, `info`, `warn`, `error` | `info` |
-| `WA_SESSION_PATH` | Ruta donde se guarda la sesión de WhatsApp | `./.wwebjs_auth` |
+| `WA_SESSION_PATH` | Ruta de la sesión. Relativa = relativa a esta carpeta `whatsapp/`, no al directorio actual | `.wwebjs_auth` |
 | `WA_SESSION_NAME` | Nombre de la sesión (permite múltiples) | `mcp-session` |
-| `WA_READY_TIMEOUT_MS` | Tiempo máx. esperando a que WhatsApp esté listo | `30000` |
+| `WA_READY_TIMEOUT_MS` | Tiempo máx. que una tool espera a que WhatsApp esté listo | `60000` |
+| `WA_CHROME_PATH` | Ruta a un Chrome/Chromium propio (opcional) | Chrome de puppeteer |
+| `WA_QR_MAX_RETRIES` | Renovaciones del QR (cada ~20 s) antes de pausar si nadie lo escanea | `5` |
+| `WA_QR_TERMINAL` | `1` = imprimir también el QR en ASCII en el log | `0` |
 
 ---
 
@@ -64,7 +67,7 @@ cp .env.example .env
 npm run dev
 ```
 
-> ⚠️ **Nota**: El servidor usa `stdio` para comunicarse con el cliente MCP. Esto significa que cuando VS Code lo gestiona, el QR **no aparece en ningún panel visible**. Usa el script `authenticate.mjs` para la autenticación inicial (ver sección siguiente).
+> ⚠️ **Nota**: El servidor usa `stdio` para comunicarse con el cliente MCP, así que el QR no se ve en la terminal cuando lo arranca VS Code. Usa la tool `get_whatsapp_qr` o el script `authenticate.mjs` (ver sección siguiente).
 
 ---
 
@@ -77,35 +80,31 @@ npm run build
 
 ---
 
-## Cómo autenticar WhatsApp (proceso recomendado)
+## Cómo autenticar WhatsApp
 
-Debido a que el servidor usa `stdio`, el QR no es visible cuando VS Code lo arranca directamente. El flujo correcto es:
+**Opción A — Desde el propio agente (recomendada):**
+con el servidor arrancado, pide al agente que ejecute `get_whatsapp_qr`. Devuelve el QR como imagen; también se guarda en `.wwebjs_auth/qr.png`.
 
-**Paso 1 — Primera autenticación (script independiente):**
+**Opción B — Desde la terminal** (con VS Code / Claude Desktop cerrados, porque dos Chrome no pueden abrir la misma sesión):
 
 ```bash
-node authenticate.mjs
+../start.sh --kill        # cierra instancias anteriores
+node authenticate.mjs     # funciona desde cualquier carpeta
 ```
 
-Este script arranca Chrome de forma autónoma, muestra el QR grande en la terminal y espera 15 segundos tras la autenticación para guardar la sesión correctamente antes de cerrarse.
+En ambos casos: WhatsApp en el móvil → **Dispositivos vinculados** → **Vincular un dispositivo** → escanear.
 
-**Paso 2 — Escanear:**
-WhatsApp en el móvil → `···` → **Dispositivos vinculados** → **Vincular un dispositivo** → escanear QR
+### Cómo se comporta el QR y la reconexión
 
-**Paso 3 — Recargar el cliente MCP:**
-Una vez el script termina (cuenta atrás de 15s), recargar VS Code para que el servidor MCP arranque con la sesión guardada.
+| Situación | Qué hace el servidor |
+|---|---|
+| Hay sesión guardada | Conecta sin QR |
+| No hay sesión | Genera QR (sin imprimirlo en bucle). Se renueva `WA_QR_MAX_RETRIES` veces y luego **se pausa** (`qr_expired`) |
+| Caída de red / Chrome | **Reconecta solo** (5 s, 10 s, 20 s… hasta 2 min) |
+| Sesión cerrada desde el móvil | **Se pausa** (`logged_out`) |
+| Sesión corrupta | **Se pausa** (`auth_failure`) |
 
-**Paso 4 — Usos posteriores:**
-La sesión persiste en `WA_SESSION_PATH`. No vuelve a pedir QR salvo que:
-- Cierres la sesión desde el móvil (WhatsApp → Dispositivos vinculados → cerrar sesión)
-- Pase mucho tiempo sin conectarse
-- Borres manualmente la carpeta `.wwebjs_auth/`
-
-**Si necesitas reautenticar:**
-```bash
-rm -rf .wwebjs_auth
-node authenticate.mjs
-```
+En pausa no se generan QR ni reintentos. Para salir: `get_whatsapp_qr` (genera un QR nuevo) o `reconnect_whatsapp` (reconexión manual; con `resetSession: true` borra la sesión y obliga a vincular de nuevo).
 
 ---
 
