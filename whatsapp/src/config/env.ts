@@ -28,6 +28,10 @@ export const config = {
     readyTimeoutMs: parseInt(process.env["WA_READY_TIMEOUT_MS"] ?? "60000", 10),
     // Ruta opcional a un Chrome/Chromium ya instalado (evita depender del Chrome de puppeteer).
     chromePath: process.env["WA_CHROME_PATH"] || undefined,
+    // Renovaciones del QR antes de pausar (WhatsApp lo renueva cada ~20 s). 5 ≈ 2 minutos.
+    qrMaxRetries: Math.max(1, parseInt(process.env["WA_QR_MAX_RETRIES"] ?? "5", 10) || 5),
+    // QR en ASCII también en el log (stderr). Por defecto no, para no llenar el log.
+    qrTerminal: /^(1|true|yes)$/i.test(process.env["WA_QR_TERMINAL"] ?? ""),
   },
 } as const;
 

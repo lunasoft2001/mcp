@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { EventEmitter } from "node:events";
 import path from "node:path";
 import { Client, LocalAuth, MessageMedia } from "whatsapp-web.js";
 import qrcodeTerminal from "qrcode-terminal";
@@ -23,20 +24,27 @@ type GroupChatLike = {
   getInviteCode: () => Promise<string>;
 };
 
+/** Estados en los que NO se reintenta solo: hace falta que el usuario actúe (QR o reconnect_whatsapp). */
+const PAUSED_STATES: WhatsAppStatus[] = ["qr_expired", "logged_out", "auth_failure"];
+
 class WhatsAppClient {
   private client: Client | null = null;
   private status: WhatsAppStatus = "initializing";
   private readySince: Date | null = null;
   private lastError: string | null = null;
   private lastQr: string | null = null;
+  private qrCount = 0;
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private starting = false;
   private shuttingDown = false;
+  // Avisa de cada cambio de estado (lo usan waitUntilReady y requestQr).
+  private events = new EventEmitter();
 
-  // Promesas pendientes de waitUntilReady(). Se resuelven en cada evento "ready",
-  // también después de una reconexión (la versión anterior usaba una única promesa
-  // que, tras desconectarse, ya estaba resuelta y dejaba pasar operaciones sin conexión).
-  private waiters = new Set<{ resolve: () => void; reject: (e: Error) => void }>();
+  private setStatus(status: WhatsAppStatus): void {
+    this.status = status;
+    this.events.emit("status", status);
+  }
 
   private createClient(): Client {
     fs.mkdirSync(config.wa.sessionPath, { recursive: true });
@@ -45,6 +53,9 @@ class WhatsAppClient {
         clientId: config.wa.sessionName,
         dataPath: config.wa.sessionPath,
       }),
+      // WhatsApp renueva el QR cada ~20 s indefinidamente. Con este límite, si nadie lo
+      // escanea, el cliente se detiene (estado qr_expired) en vez de quedarse en bucle.
+      qrMaxRetries: config.wa.qrMaxRetries,
       puppeteer: {
         headless: true,
         executablePath: config.wa.chromePath,
@@ -57,67 +68,107 @@ class WhatsAppClient {
 
   private registerEvents(client: Client): void {
     client.on("qr", (qr) => {
-      this.status = "qr_pending";
+      if (client !== this.client) return; // evento de un cliente antiguo
       this.lastQr = qr;
-      // El QR va a stderr y a un PNG. Nunca a stdout: es el canal del protocolo MCP.
-      QRCode.toFile(QR_PNG_PATH, qr, { width: 400, margin: 2 })
-        .then(() => logger.info(`QR pendiente de escanear. Imagen en: ${QR_PNG_PATH} (o usa la tool get_whatsapp_qr).`))
-        .catch((err) => logger.warn("No se pudo guardar el QR como PNG.", { err: String(err) }));
-      qrcodeTerminal.generate(qr, { small: true }, (s) => process.stderr.write(s + "\n"));
+      this.qrCount++;
+      // El PNG se sobrescribe en silencio con cada renovación.
+      QRCode.toFile(QR_PNG_PATH, qr, { width: 400, margin: 2 }).catch((err) =>
+        logger.warn("No se pudo guardar el QR como PNG.", { err: String(err) })
+      );
+      if (this.qrCount === 1) {
+        // Una sola línea de log por emparejamiento, no un QR nuevo cada 20 s.
+        logger.info(
+          `Hace falta vincular WhatsApp. Usa la tool get_whatsapp_qr (o abre ${QR_PNG_PATH}). ` +
+            `El QR se renueva ${config.wa.qrMaxRetries} veces y después se detiene.`
+        );
+      }
+      if (config.wa.qrTerminal) {
+        // Opcional (WA_QR_TERMINAL=1): QR en ASCII por stderr. Nunca en stdout: es el canal MCP.
+        qrcodeTerminal.generate(qr, { small: true }, (q) => process.stderr.write(q + "\n"));
+      }
+      this.setStatus("qr_pending");
     });
 
     client.on("authenticated", () => {
-      this.status = "authenticating";
-      this.lastQr = null;
-      fs.rm(QR_PNG_PATH, { force: true }, () => undefined);
+      if (client !== this.client) return;
+      this.clearQr();
       logger.info("QR aceptado. Cargando sesión...");
+      this.setStatus("authenticating");
     });
 
     client.on("ready", () => {
-      this.status = "ready";
+      if (client !== this.client) return;
       this.readySince = new Date();
       this.lastError = null;
       this.reconnectAttempts = 0;
       logger.info("WhatsApp listo.", { session: config.wa.sessionName, user: client.info?.wid?.user });
-      for (const w of this.waiters) w.resolve();
-      this.waiters.clear();
+      this.setStatus("ready");
     });
 
     client.on("auth_failure", (msg) => {
-      this.status = "auth_failure";
+      if (client !== this.client) return;
       this.lastError = `Fallo de autenticación: ${msg}`;
-      logger.error("Fallo de autenticación WhatsApp. Borra la carpeta de sesión y vuelve a escanear el QR.", { msg });
-      this.rejectWaiters(new Error(this.lastError));
+      logger.error("Fallo de autenticación. Usa reconnect_whatsapp con resetSession=true para vincular de nuevo.", { msg });
+      this.setStatus("auth_failure");
     });
 
     client.on("disconnected", (reason) => {
+      if (client !== this.client) return;
       this.readySince = null;
-      if (reason === "LOGOUT") {
-        // El usuario quitó el dispositivo vinculado desde el móvil: hace falta un QR nuevo.
-        this.status = "logged_out";
-        this.lastError = "Sesión cerrada desde el móvil. Hace falta escanear un QR nuevo.";
-      } else {
-        this.status = "disconnected";
-        this.lastError = `Desconectado: ${String(reason)}`;
+      const r = String(reason);
+      if (r === "Max qrcode retries reached") {
+        // Nadie escaneó el QR: paramos y esperamos a que el usuario lo pida.
+        // whatsapp-web.js ya destruye el cliente él mismo tras este evento.
+        this.client = null;
+        this.clearQr();
+        this.lastError = "El QR caducó sin escanearse.";
+        logger.info("QR caducado sin escanear. En pausa hasta que se llame a get_whatsapp_qr.");
+        this.setStatus("qr_expired");
+        return;
       }
-      logger.warn("WhatsApp desconectado.", { reason });
+      if (r === "LOGOUT") {
+        // Dispositivo desvinculado desde el móvil (la librería borra la sesión).
+        // No reconectamos solos: eso volvería a generar QR sin que nadie los mire.
+        this.lastError = "Sesión cerrada desde el móvil.";
+        logger.warn("Sesión cerrada desde el móvil. En pausa hasta que se llame a get_whatsapp_qr.");
+        this.setStatus("logged_out");
+        void this.destroyClient();
+        return;
+      }
+      // Caída de red, conflicto, etc.: la sesión sigue siendo válida → reconectar solo.
+      this.lastError = `Desconectado: ${r}`;
+      logger.warn("WhatsApp desconectado.", { reason: r });
+      this.setStatus("disconnected");
       this.scheduleReconnect();
     });
   }
 
+  private clearQr(): void {
+    this.lastQr = null;
+    fs.rm(QR_PNG_PATH, { force: true }, () => undefined);
+  }
+
   /** Arranca el cliente. Si falla (Chrome bloqueado, red…), reintenta con espera creciente. */
   async initialize(): Promise<void> {
-    if (this.shuttingDown) return;
-    this.status = "initializing";
+    if (this.shuttingDown || this.starting || this.client) return;
+    this.starting = true;
+    this.qrCount = 0;
+    this.setStatus("initializing");
     logger.info("Inicializando cliente WhatsApp...", { sessionPath: config.wa.sessionPath });
-    this.client = this.createClient();
+    const client = this.createClient();
+    this.client = client;
     try {
-      await this.client.initialize();
+      await client.initialize();
     } catch (err) {
-      this.status = "disconnected";
-      this.lastError = explainInitError(err);
-      logger.error("No se pudo iniciar WhatsApp.", { err: this.lastError });
-      this.scheduleReconnect();
+      if (client === this.client && this.status !== "qr_expired") {
+        this.lastError = explainInitError(err);
+        logger.error("No se pudo iniciar WhatsApp.", { err: this.lastError });
+        await this.destroyClient();
+        this.setStatus("disconnected");
+        this.scheduleReconnect();
+      }
+    } finally {
+      this.starting = false;
     }
   }
 
@@ -132,6 +183,59 @@ class WhatsAppClient {
       await this.initialize();
     }, delay);
     this.reconnectTimer.unref();
+  }
+
+  /**
+   * Reconexión manual (tool reconnect_whatsapp y get_whatsapp_qr).
+   * resetSession=true borra la sesión guardada → obliga a escanear un QR nuevo.
+   */
+  async reconnect(resetSession = false): Promise<void> {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempts = 0;
+    this.lastError = null;
+    this.clearQr();
+    await this.destroyClient();
+    if (resetSession) {
+      const dir = path.join(config.wa.sessionPath, `session-${config.wa.sessionName}`);
+      await fs.promises.rm(dir, { recursive: true, force: true });
+      logger.info("Sesión borrada.", { dir });
+    }
+    void this.initialize();
+  }
+
+  /**
+   * Devuelve el QR para vincular, arrancando el cliente si estaba en pausa.
+   * Espera como mucho timeoutMs a que llegue el QR (o a que se conecte sin QR).
+   */
+  async requestQr(timeoutMs = 45_000): Promise<{ status: WhatsAppStatus; png: string | null }> {
+    if (this.status === "ready") return { status: "ready", png: null };
+    if (PAUSED_STATES.includes(this.status) || (this.status === "disconnected" && !this.starting)) {
+      await this.reconnect(this.status === "auth_failure");
+    }
+    if (!this.lastQr) {
+      await this.waitForStatus(["qr_pending", "ready", "authenticating", ...PAUSED_STATES], timeoutMs);
+    }
+    return { status: this.status, png: await this.getQrPngBase64() };
+  }
+
+  /** Espera a que el estado sea uno de los indicados (o vence el tiempo, sin error). */
+  private waitForStatus(targets: WhatsAppStatus[], timeoutMs: number): Promise<void> {
+    if (targets.includes(this.status)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onStatus = (st: WhatsAppStatus) => {
+        if (targets.includes(st)) done();
+      };
+      const done = () => {
+        clearTimeout(timer);
+        this.events.off("status", onStatus);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      this.events.on("status", onStatus);
+    });
   }
 
   private async destroyClient(): Promise<void> {
@@ -149,51 +253,33 @@ class WhatsAppClient {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.rejectWaiters(new Error("El servidor se está cerrando."));
+    this.events.emit("status", "shutdown");
     await this.destroyClient();
-  }
-
-  private rejectWaiters(err: Error): void {
-    for (const w of this.waiters) w.reject(err);
-    this.waiters.clear();
   }
 
   /** Espera a que WhatsApp esté listo, con un mensaje de error útil si no lo está. */
   async waitUntilReady(): Promise<Client> {
     if (this.status === "ready" && this.client) return this.client;
-    if (this.status === "auth_failure" || this.status === "logged_out" || this.status === "qr_pending") {
+    // Sin vincular o en pausa: fallar al momento con instrucciones, no esperar el timeout.
+    if (this.status === "qr_pending" || PAUSED_STATES.includes(this.status)) {
       throw new Error(this.notReadyMessage());
     }
-    await new Promise<void>((resolve, reject) => {
-      const waiter = {
-        resolve: () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        reject: (e: Error) => {
-          clearTimeout(timer);
-          reject(e);
-        },
-      };
-      const timer = setTimeout(() => {
-        this.waiters.delete(waiter);
-        reject(new Error(this.notReadyMessage()));
-      }, config.wa.readyTimeoutMs);
-      this.waiters.add(waiter);
-    });
-    if (!this.client) throw new Error(this.notReadyMessage());
+    await this.waitForStatus(["ready", "qr_pending", ...PAUSED_STATES], config.wa.readyTimeoutMs);
+    if (this.status !== "ready" || !this.client) throw new Error(this.notReadyMessage());
     return this.client;
   }
 
   private notReadyMessage(): string {
     switch (this.status) {
       case "qr_pending":
-        return "WhatsApp no está vinculado. Escanea el QR: usa la tool get_whatsapp_qr o abre " + QR_PNG_PATH;
+        return "WhatsApp no está vinculado. Usa la tool get_whatsapp_qr y escanea el QR.";
+      case "qr_expired":
       case "logged_out":
+        return `${this.lastError ?? ""} WhatsApp no está vinculado: usa la tool get_whatsapp_qr para generar un QR nuevo.`.trim();
       case "auth_failure":
-        return `${this.lastError ?? "Sesión no válida."} Usa get_whatsapp_qr cuando aparezca el QR nuevo.`;
+        return `${this.lastError ?? "Sesión no válida."} Usa reconnect_whatsapp con resetSession=true y luego get_whatsapp_qr.`;
       default:
-        return `WhatsApp no está listo (estado: ${this.status}).${this.lastError ? ` Último error: ${this.lastError}` : ""}`;
+        return `WhatsApp no está listo (estado: ${this.status}).${this.lastError ? ` Último error: ${this.lastError}` : ""} Si no se recupera, usa reconnect_whatsapp.`;
     }
   }
 

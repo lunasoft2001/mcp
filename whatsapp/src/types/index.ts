@@ -35,6 +35,7 @@ export interface ParticipantOperationResult extends OperationResult {
 export type WhatsAppStatus =
   | "initializing"
   | "qr_pending"     // Esperando escaneo de QR
+  | "qr_expired"     // Nadie escaneó el QR: en pausa hasta get_whatsapp_qr
   | "authenticating" // QR escaneado, autenticando
   | "ready"          // Listo para operar
   | "disconnected"   // Conexión perdida; se reintenta solo

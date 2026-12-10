@@ -56,6 +56,8 @@ cp .env.example .env
 | `WA_SESSION_NAME` | Nombre de la sesión (permite múltiples) | `mcp-session` |
 | `WA_READY_TIMEOUT_MS` | Tiempo máx. que una tool espera a que WhatsApp esté listo | `60000` |
 | `WA_CHROME_PATH` | Ruta a un Chrome/Chromium propio (opcional) | Chrome de puppeteer |
+| `WA_QR_MAX_RETRIES` | Renovaciones del QR (cada ~20 s) antes de pausar si nadie lo escanea | `5` |
+| `WA_QR_TERMINAL` | `1` = imprimir también el QR en ASCII en el log | `0` |
 
 ---
 
@@ -92,14 +94,17 @@ node authenticate.mjs     # funciona desde cualquier carpeta
 
 En ambos casos: WhatsApp en el móvil → **Dispositivos vinculados** → **Vincular un dispositivo** → escanear.
 
-La sesión persiste en `WA_SESSION_PATH`. Si se cierra desde el móvil, el servidor pasa a `logged_out`, genera un QR nuevo y basta con volver a usar `get_whatsapp_qr`. Si la conexión se cae por otros motivos, reconecta solo.
+### Cómo se comporta el QR y la reconexión
 
-**Si la sesión se corrompe (`auth_failure`):**
-```bash
-../start.sh --kill
-rm -rf .wwebjs_auth
-```
-y vuelve a vincular.
+| Situación | Qué hace el servidor |
+|---|---|
+| Hay sesión guardada | Conecta sin QR |
+| No hay sesión | Genera QR (sin imprimirlo en bucle). Se renueva `WA_QR_MAX_RETRIES` veces y luego **se pausa** (`qr_expired`) |
+| Caída de red / Chrome | **Reconecta solo** (5 s, 10 s, 20 s… hasta 2 min) |
+| Sesión cerrada desde el móvil | **Se pausa** (`logged_out`) |
+| Sesión corrupta | **Se pausa** (`auth_failure`) |
+
+En pausa no se generan QR ni reintentos. Para salir: `get_whatsapp_qr` (genera un QR nuevo) o `reconnect_whatsapp` (reconexión manual; con `resetSession: true` borra la sesión y obliga a vincular de nuevo).
 
 ---
 

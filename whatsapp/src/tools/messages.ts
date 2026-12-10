@@ -174,10 +174,11 @@ Error si el archivo no existe, el destino no existe, o WhatsApp no está autenti
 Estados posibles de WhatsApp:
   - initializing: arrancando
   - qr_pending: esperando que escanees el QR
+  - qr_expired: el QR caducó sin escanearse (en pausa)
   - authenticating: QR escaneado, procesando sesión
   - ready: listo para operar
   - disconnected: conexión perdida (reintenta solo)
-  - logged_out: desvinculado desde el móvil, hace falta QR nuevo
+  - logged_out: desvinculado desde el móvil (en pausa, hace falta QR nuevo)
   - auth_failure: fallo de autenticación
 
 Sin parámetros.`,
@@ -189,10 +190,11 @@ Sin parámetros.`,
       const hints: Partial<Record<HealthStatus["whatsapp"], string>> = {
         initializing: "Arrancando Chrome y cargando la sesión. Reintenta en 10-20 s.",
         authenticating: "Cargando chats. Reintenta en 10-20 s.",
-        qr_pending: `Hay que vincular el móvil: llama a get_whatsapp_qr o abre ${QR_PNG_PATH}.`,
-        disconnected: "Conexión perdida; el servidor reintenta solo.",
-        logged_out: "El dispositivo se desvinculó desde el móvil. Espera el QR nuevo y usa get_whatsapp_qr.",
-        auth_failure: "Sesión corrupta: cierra el servidor, borra la carpeta .wwebjs_auth y vuelve a vincular.",
+        qr_pending: "Hay que vincular el móvil: llama a get_whatsapp_qr y escanea el QR.",
+        qr_expired: "El QR caducó sin escanearse. Llama a get_whatsapp_qr para generar uno nuevo.",
+        disconnected: "Conexión perdida; el servidor reintenta solo. Si no se recupera, usa reconnect_whatsapp.",
+        logged_out: "El dispositivo se desvinculó desde el móvil. Llama a get_whatsapp_qr para vincularlo de nuevo.",
+        auth_failure: "Sesión corrupta: usa reconnect_whatsapp con resetSession=true y después get_whatsapp_qr.",
       };
       const health: HealthStatus = {
         mcpServer: "ok",
@@ -212,28 +214,79 @@ Sin parámetros.`,
     "get_whatsapp_qr",
     {
       title: "Obtener el QR para vincular WhatsApp",
-      description: `Devuelve el QR pendiente como imagen para vincular la cuenta
+      description: `Devuelve el QR como imagen para vincular la cuenta
 (WhatsApp en el móvil → Dispositivos vinculados → Vincular un dispositivo).
-El QR caduca en unos 20 segundos y se renueva solo: si falla el escaneo, vuelve a llamar.
+
+Si el servidor estaba en pausa (QR caducado, sesión cerrada desde el móvil), lo reactiva
+y espera a que aparezca un QR nuevo. El QR caduca en ~20 s: si el escaneo falla, vuelve a llamar.
 Si ya está vinculado, lo indica. Sin parámetros.`,
       inputSchema: {},
-      annotations: { readOnlyHint: true, destructiveHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async () => {
-      const status = whatsappClient.getStatus();
-      if (status === "ready") {
-        return { content: [{ type: "text", text: `WhatsApp ya está vinculado (${whatsappClient.getMe() ?? "?"}). No hace falta QR.` }] };
+      try {
+        const { status, png } = await whatsappClient.requestQr();
+        if (status === "ready") {
+          return { content: [{ type: "text", text: `WhatsApp ya está vinculado (${whatsappClient.getMe() ?? "?"}). No hace falta QR.` }] };
+        }
+        if (status === "authenticating") {
+          return { content: [{ type: "text", text: "La sesión guardada es válida y se está cargando; no hace falta QR. Comprueba healthcheck_whatsapp en unos segundos." }] };
+        }
+        if (!png) {
+          const err = whatsappClient.getLastError();
+          return {
+            content: [{ type: "text", text: `No se pudo obtener un QR (estado: ${status}).${err ? ` Último error: ${err}` : ""} Reintenta en unos segundos.` }],
+            isError: true,
+          };
+        }
+        return {
+          content: [
+            { type: "text", text: `Escanea este QR con WhatsApp (caduca en ~20 s; si falla, vuelve a llamar). Copia en: ${QR_PNG_PATH}` },
+            { type: "image", data: png, mimeType: "image/png" },
+          ],
+        };
+      } catch (err) {
+        logger.error("get_whatsapp_qr error", { err: String(err) });
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
-      const png = await whatsappClient.getQrPngBase64();
-      if (!png) {
-        return { content: [{ type: "text", text: `No hay QR disponible ahora (estado: ${status}). Reintenta en unos segundos.` }] };
+    }
+  );
+
+  // ─── reconnect_whatsapp ────────────────────────────────────────────────────
+  server.registerTool(
+    "reconnect_whatsapp",
+    {
+      title: "Reconectar WhatsApp",
+      description: `Fuerza la reconexión: cierra el navegador interno y vuelve a arrancar con la sesión guardada.
+Úsala cuando healthcheck_whatsapp muestre "disconnected" mucho tiempo o algo se quede colgado.
+
+Args:
+  - resetSession: si true, BORRA la sesión guardada y obliga a vincular de nuevo con un QR.
+    Solo para "auth_failure" o una sesión que no carga. Pide confirmación al usuario antes.
+
+Devuelve el estado tras la reconexión (espera hasta ~45 s).`,
+      inputSchema: {
+        resetSession: z.boolean().optional().default(false).describe("true = borrar la sesión y vincular de nuevo con QR"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    async ({ resetSession }) => {
+      try {
+        await whatsappClient.reconnect(resetSession);
+        const { status } = await whatsappClient.requestQr();
+        const next =
+          status === "ready"
+            ? `✅ Conectado como ${whatsappClient.getMe() ?? "?"}.`
+            : status === "qr_pending"
+              ? "Hace falta vincular: llama a get_whatsapp_qr."
+              : status === "authenticating"
+                ? "Sesión válida, cargando chats. Comprueba healthcheck_whatsapp en unos segundos."
+                : `Estado: ${status}. ${whatsappClient.getLastError() ?? ""}`;
+        return { content: [{ type: "text", text: `Reconexión lanzada${resetSession ? " (sesión borrada)" : ""}. ${next}` }] };
+      } catch (err) {
+        logger.error("reconnect_whatsapp error", { err: String(err) });
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
-      return {
-        content: [
-          { type: "text", text: `Escanea este QR con WhatsApp (caduca en ~20 s). También está guardado en: ${QR_PNG_PATH}` },
-          { type: "image", data: png, mimeType: "image/png" },
-        ],
-      };
     }
   );
 }
