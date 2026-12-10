@@ -219,6 +219,7 @@ Sin parámetros.`,
 
 Si el servidor estaba en pausa (QR caducado, sesión cerrada desde el móvil), lo reactiva
 y espera a que aparezca un QR nuevo. El QR caduca en ~20 s: si el escaneo falla, vuelve a llamar.
+En macOS también lo abre en Vista Previa (desactivable con WA_QR_OPEN=0).
 Si ya está vinculado, lo indica. Sin parámetros.`,
       inputSchema: {},
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -239,9 +240,13 @@ Si ya está vinculado, lo indica. Sin parámetros.`,
             isError: true,
           };
         }
+        const opened = await whatsappClient.openQrInViewer().catch(() => false);
         return {
           content: [
-            { type: "text", text: `Escanea este QR con WhatsApp (caduca en ~20 s; si falla, vuelve a llamar). Copia en: ${QR_PNG_PATH}` },
+            {
+              type: "text",
+              text: `Escanea este QR con WhatsApp (caduca en ~20 s; si falla, vuelve a llamar).${opened ? " Lo he abierto en Vista Previa." : ""} Copia en: ${QR_PNG_PATH}`,
+            },
             { type: "image", data: png, mimeType: "image/png" },
           ],
         };
@@ -261,12 +266,12 @@ Si ya está vinculado, lo indica. Sin parámetros.`,
 Úsala cuando healthcheck_whatsapp muestre "disconnected" mucho tiempo o algo se quede colgado.
 
 Args:
-  - resetSession: si true, BORRA la sesión guardada y obliga a vincular de nuevo con un QR.
+  - resetSession: si true, ARCHIVA la sesión guardada (session-…backup-<fecha>) y obliga a vincular de nuevo con un QR.
     Solo para "auth_failure" o una sesión que no carga. Pide confirmación al usuario antes.
 
 Devuelve el estado tras la reconexión (espera hasta ~45 s).`,
       inputSchema: {
-        resetSession: z.boolean().optional().default(false).describe("true = borrar la sesión y vincular de nuevo con QR"),
+        resetSession: z.boolean().optional().default(false).describe("true = archivar la sesión actual y vincular de nuevo con QR"),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
@@ -282,7 +287,7 @@ Devuelve el estado tras la reconexión (espera hasta ~45 s).`,
               : status === "authenticating"
                 ? "Sesión válida, cargando chats. Comprueba healthcheck_whatsapp en unos segundos."
                 : `Estado: ${status}. ${whatsappClient.getLastError() ?? ""}`;
-        return { content: [{ type: "text", text: `Reconexión lanzada${resetSession ? " (sesión borrada)" : ""}. ${next}` }] };
+        return { content: [{ type: "text", text: `Reconexión lanzada${resetSession ? " (sesión anterior archivada)" : ""}. ${next}` }] };
       } catch (err) {
         logger.error("reconnect_whatsapp error", { err: String(err) });
         return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };

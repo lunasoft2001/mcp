@@ -58,6 +58,7 @@ cp .env.example .env
 | `WA_CHROME_PATH` | Ruta a un Chrome/Chromium propio (opcional) | Chrome de puppeteer |
 | `WA_QR_MAX_RETRIES` | Renovaciones del QR (cada ~20 s) antes de pausar si nadie lo escanea | `5` |
 | `WA_QR_TERMINAL` | `1` = imprimir también el QR en ASCII en el log | `0` |
+| `WA_QR_OPEN` | macOS: `get_whatsapp_qr` abre el QR en Vista Previa | `1` |
 
 ---
 
@@ -104,7 +105,7 @@ En ambos casos: WhatsApp en el móvil → **Dispositivos vinculados** → **Vinc
 | Sesión cerrada desde el móvil | **Se pausa** (`logged_out`) |
 | Sesión corrupta | **Se pausa** (`auth_failure`) |
 
-En pausa no se generan QR ni reintentos. Para salir: `get_whatsapp_qr` (genera un QR nuevo) o `reconnect_whatsapp` (reconexión manual; con `resetSession: true` borra la sesión y obliga a vincular de nuevo).
+En pausa no se generan QR ni reintentos. Para salir: `get_whatsapp_qr` (genera un QR nuevo) o `reconnect_whatsapp` (reconexión manual; con `resetSession: true` archiva la sesión y obliga a vincular de nuevo).
 
 ---
 

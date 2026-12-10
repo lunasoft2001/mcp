@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { Client, LocalAuth, MessageMedia } from "whatsapp-web.js";
@@ -199,9 +200,13 @@ class WhatsAppClient {
     this.clearQr();
     await this.destroyClient();
     if (resetSession) {
+      // Se archiva (no se borra) por si hay que recuperarla: session-<nombre>.backup-<fecha>
       const dir = path.join(config.wa.sessionPath, `session-${config.wa.sessionName}`);
-      await fs.promises.rm(dir, { recursive: true, force: true });
-      logger.info("Sesión borrada.", { dir });
+      if (fs.existsSync(dir)) {
+        const backup = `${dir}.backup-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+        await fs.promises.rename(dir, backup);
+        logger.info("Sesión archivada.", { backup });
+      }
     }
     void this.initialize();
   }
@@ -297,6 +302,19 @@ class WhatsAppClient {
   }
   getMe(): string | null {
     return this.status === "ready" ? (this.client?.info?.wid?.user ?? null) : null;
+  }
+
+  /**
+   * En macOS abre el QR en Vista Previa (útil en clientes que no muestran imágenes, como Copilot).
+   * Se escribe el PNG primero para que sea el QR vigente. Desactivable con WA_QR_OPEN=0.
+   */
+  async openQrInViewer(): Promise<boolean> {
+    if (!this.lastQr || process.platform !== "darwin" || !config.wa.qrOpen) return false;
+    await QRCode.toFile(QR_PNG_PATH, this.lastQr, { width: 400, margin: 2 });
+    execFile("open", ["-a", "Preview", QR_PNG_PATH], (err) => {
+      if (err) logger.warn("No se pudo abrir el QR en Vista Previa.", { err: String(err) });
+    });
+    return true;
   }
 
   /** Devuelve el QR pendiente como PNG en base64, o null si no hay QR pendiente. */
