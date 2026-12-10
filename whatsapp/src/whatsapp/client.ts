@@ -37,7 +37,10 @@ class WhatsAppClient {
   private qrCount = 0;
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
-  private starting = false;
+  // Cada arranque tiene un número; los resultados de arranques anteriores se ignoran.
+  // (Sustituye al antiguo flag "starting", que podía quedarse bloqueado y descartar reconexiones.)
+  private generation = 0;
+  private watchedBrowsers = new WeakSet<object>();
   private shuttingDown = false;
   // Avisa de cada cambio de estado (lo usan waitUntilReady y requestQr).
   private events = new EventEmitter();
@@ -70,6 +73,7 @@ class WhatsAppClient {
   private registerEvents(client: Client): void {
     client.on("qr", (qr) => {
       if (client !== this.client) return; // evento de un cliente antiguo
+      this.watchBrowser(client);
       this.lastQr = qr;
       this.qrCount++;
       // El PNG se sobrescribe en silencio con cada renovación.
@@ -92,6 +96,7 @@ class WhatsAppClient {
 
     client.on("authenticated", () => {
       if (client !== this.client) return;
+      this.watchBrowser(client);
       this.clearQr();
       logger.info("QR aceptado. Cargando sesión...");
       this.setStatus("authenticating");
@@ -151,26 +156,47 @@ class WhatsAppClient {
 
   /** Arranca el cliente. Si falla (Chrome bloqueado, red…), reintenta con espera creciente. */
   async initialize(): Promise<void> {
-    if (this.shuttingDown || this.starting || this.client) return;
-    this.starting = true;
+    if (this.shuttingDown || this.client) return;
+    const gen = ++this.generation;
     this.qrCount = 0;
     this.setStatus("initializing");
     logger.info("Inicializando cliente WhatsApp...", { sessionPath: config.wa.sessionPath });
-    const client = this.createClient();
-    this.client = client;
+    let client: Client | null = null;
     try {
+      // createClient() también puede fallar (p.ej. carpeta de sesión sin permisos): va dentro del try.
+      client = this.createClient();
+      this.client = client;
       await client.initialize();
+      this.watchBrowser(client);
     } catch (err) {
-      if (client === this.client && this.status !== "qr_expired") {
-        this.lastError = explainInitError(err);
-        logger.error("No se pudo iniciar WhatsApp.", { err: this.lastError });
-        await this.destroyClient();
-        this.setStatus("disconnected");
-        this.scheduleReconnect();
-      }
-    } finally {
-      this.starting = false;
+      // Si entretanto hubo un reconnect() o un cierre, este resultado ya no cuenta.
+      if (gen !== this.generation || this.shuttingDown || this.status === "qr_expired") return;
+      this.lastError = explainInitError(err);
+      logger.error("No se pudo iniciar WhatsApp.", { err: this.lastError });
+      await this.destroyClient();
+      this.setStatus("disconnected");
+      this.scheduleReconnect();
     }
+  }
+
+  /**
+   * Vigila el Chrome interno. Si se cae después de "ready", whatsapp-web.js no emite
+   * "disconnected" y el estado se quedaría en "ready" para siempre.
+   */
+  private watchBrowser(client: Client): void {
+    const browser = (client as unknown as { pupBrowser?: { on: (ev: string, fn: () => void) => void } }).pupBrowser;
+    if (!browser || this.watchedBrowsers.has(browser)) return;
+    this.watchedBrowsers.add(browser);
+    browser.on("disconnected", () => {
+      // destroyClient() pone this.client = null antes de cerrar: así se distinguen los cierres deliberados.
+      if (client !== this.client || this.shuttingDown) return;
+      this.client = null;
+      this.readySince = null;
+      this.lastError = "El navegador interno (Chrome) se cerró inesperadamente.";
+      logger.warn(this.lastError);
+      this.setStatus("disconnected");
+      this.scheduleReconnect();
+    });
   }
 
   private scheduleReconnect(): void {
@@ -217,7 +243,7 @@ class WhatsAppClient {
    */
   async requestQr(timeoutMs = 45_000): Promise<{ status: WhatsAppStatus; png: string | null }> {
     if (this.status === "ready") return { status: "ready", png: null };
-    if (PAUSED_STATES.includes(this.status) || (this.status === "disconnected" && !this.starting)) {
+    if (PAUSED_STATES.includes(this.status) || (this.status === "disconnected" && !this.client)) {
       await this.reconnect(this.status === "auth_failure");
     }
     if (!this.lastQr) {
@@ -389,8 +415,8 @@ class WhatsAppClient {
     // OPERACIÓN DESTRUCTIVA. Requiere que la cuenta vinculada sea administradora del grupo.
     const chat = await this.getGroupChat(groupId);
     const waId = normalizePhoneToWaId(phoneNumber);
-    const isMember = chat.participants?.some((p) => p.id._serialized === waId);
-    if (chat.participants && !isMember) throw new Error(`${waId} no es miembro de este grupo.`);
+    // Sin comprobar pertenencia aquí: los miembros pueden figurar como @lid y
+    // removeParticipants() ya resuelve el número a cualquiera de los dos identificadores.
     await chat.removeParticipants([waId]);
     return `Participante ${waId} eliminado del grupo.`;
   }
@@ -475,10 +501,12 @@ class WhatsAppClient {
     const q = fold(search);
     const qDigits = search.replace(/\D/g, "");
     return contacts
-      .filter((c) => c.id.server === "c.us")
+      // Personas, tanto con ID clásico (@c.us) como con ID privado (@lid); fuera grupos y difusiones.
+      .filter((c) => !c.isGroup && (c.id.server === "c.us" || c.id.server === "lid"))
       .filter((c) => {
         const names = fold(`${c.name ?? ""} ${c.pushname ?? ""} ${c.shortName ?? ""}`);
-        const byDigits = qDigits.length >= 4 && (c.number ?? "").includes(qDigits);
+        // Mismo mínimo que la tool (2 caracteres): "43" o "699" buscan también en el número.
+        const byDigits = qDigits.length >= 2 && (c.number ?? "").includes(qDigits);
         return names.includes(q) || byDigits;
       })
       .sort((a, b) => Number(b.isMyContact) - Number(a.isMyContact))
@@ -548,6 +576,7 @@ function explainInitError(err: unknown): string {
  *   0699 1234567     → 43 + 6991234567 (local con 0 → DEFAULT_COUNTRY_CODE)
  *   34619880445      → 34619880445     (ya lleva código de país)
  *   619880445        → 34619880445 si DEFAULT_COUNTRY_CODE=34 (local sin 0, ≤ 9 dígitos)
+ *   431234567        → 431234567   si DEFAULT_COUNTRY_CODE=43 (ya empieza por el prefijo)
  *
  * Si ya viene como ID (…@c.us) se devuelve tal cual.
  */
@@ -566,8 +595,9 @@ export function normalizePhoneToWaId(phone: string): string {
     clean = clean.slice(2); // prefijo internacional europeo
   } else if (clean.startsWith("0")) {
     clean = config.defaultCountryCode + clean.replace(/^0+/, ""); // número local con 0
-  } else if (clean.length <= 9) {
+  } else if (clean.length <= 9 && !clean.startsWith(config.defaultCountryCode)) {
     // Demasiado corto para llevar código de país (p.ej. móvil español 6xxxxxxxx).
+    // Si ya empieza por el prefijo configurado se respeta: 431234567 (Viena, +43 1 234567) no pasa a 4343….
     clean = config.defaultCountryCode + clean;
   }
 
