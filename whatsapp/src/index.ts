@@ -1,35 +1,59 @@
 /**
  * whatsapp-mcp-server — Entry point
  *
- * Arranca el cliente de WhatsApp (en paralelo con el servidor MCP)
- * y conecta el servidor MCP al transporte stdio.
+ * Arranca el servidor MCP (stdio) y, en paralelo, el cliente de WhatsApp.
  *
- * El QR de autenticación aparece en stderr para no contaminar el canal
- * stdio que usa el protocolo MCP.
+ * stdout es EXCLUSIVO del protocolo MCP: cualquier console.log de una dependencia
+ * rompería la comunicación con el cliente ("Unexpected token…" o tools que no aparecen).
+ * Por eso redirigimos console.log/info/debug a stderr antes de cargar nada más.
  */
 
+import "./utils/stdout-guard.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { whatsappClient } from "./whatsapp/client.js";
 import { createMcpServer } from "./mcp/server.js";
 import { logger } from "./utils/logger.js";
 
+let closing = false;
+
+/** Cierra Chrome antes de salir; si no, queda un Chrome huérfano bloqueando la sesión. */
+async function shutdown(reason: string): Promise<void> {
+  if (closing) return;
+  closing = true;
+  logger.info(`Cerrando (${reason})...`);
+  const force = setTimeout(() => process.exit(0), 8000);
+  force.unref();
+  try {
+    await whatsappClient.shutdown();
+  } finally {
+    process.exit(0);
+  }
+}
+
 async function main(): Promise<void> {
   logger.info("Arrancando whatsapp-mcp-server...");
 
-  // Iniciar WhatsApp en paralelo — no bloqueamos el servidor MCP.
-  // Las tools esperarán internamente a que esté listo via waitUntilReady().
-  whatsappClient.initialize().catch((err) => {
-    logger.error("Error crítico inicializando WhatsApp.", { err: String(err) });
-    // No cerramos el proceso: el servidor MCP sigue en pie y responderá
-    // con mensajes de error claros desde healthcheck_whatsapp.
-  });
-
   const server = createMcpServer();
   const transport = new StdioServerTransport();
-
   await server.connect(transport);
-  logger.info("Servidor MCP conectado via stdio. Esperando mensajes del cliente.");
+  logger.info("Servidor MCP conectado via stdio.");
+
+  // El cliente MCP cierra stdin cuando se recarga la ventana o se para el servidor.
+  process.stdin.on("end", () => void shutdown("stdin cerrado"));
+  process.stdin.on("close", () => void shutdown("stdin cerrado"));
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(sig, () => void shutdown(sig));
+  }
+
+  // WhatsApp arranca después de conectar MCP, así las tools aparecen al instante.
+  // initialize() nunca lanza: si falla, reintenta solo y el estado se ve en healthcheck_whatsapp.
+  void whatsappClient.initialize();
 }
+
+// Un error inesperado de puppeteer no debe tumbar el servidor entero.
+process.on("unhandledRejection", (err) => {
+  logger.error("Promesa rechazada sin capturar (ignorada).", { err: String(err) });
+});
 
 main().catch((err) => {
   logger.error("Error fatal en arranque.", { err: String(err) });

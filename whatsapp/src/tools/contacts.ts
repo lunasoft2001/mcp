@@ -40,7 +40,7 @@ Error si WhatsApp no está autenticado.`,
         return { content: [{ type: "text", text: JSON.stringify(contacts, null, 2) }] };
       } catch (err) {
         logger.error("find_whatsapp_contact error", { err: String(err) });
-        return { content: [{ type: "text", text: `Error: ${String(err)}` }], isError: true };
+        return { content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
       }
     }
   );

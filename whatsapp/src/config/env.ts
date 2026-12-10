@@ -1,22 +1,35 @@
-import "dotenv/config";
+import path from "node:path";
+import dotenv from "dotenv";
 
-function requireEnv(key: string, fallback?: string): string {
-  const value = process.env[key] ?? fallback;
-  if (value === undefined) {
-    throw new Error(`Missing required environment variable: ${key}`);
-  }
-  return value;
+// Carpeta raíz del paquete (…/whatsapp), calculada desde dist/config/env.js.
+// Así las rutas por defecto NO dependen del directorio desde el que se lance el proceso
+// (VS Code, Claude Desktop o una terminal arrancan cada uno con un CWD distinto).
+export const PACKAGE_ROOT = path.resolve(__dirname, "..", "..");
+
+// Carga el .env del paquete aunque el CWD sea otro. quiet: no escribir nada en stdout.
+dotenv.config({ path: path.join(PACKAGE_ROOT, ".env"), quiet: true });
+
+function resolveFromRoot(p: string): string {
+  return path.isAbsolute(p) ? p : path.resolve(PACKAGE_ROOT, p);
 }
 
+const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
+const rawLevel = (process.env["LOG_LEVEL"] ?? "info").toLowerCase();
+
 export const config = {
-  defaultCountryCode: process.env["DEFAULT_COUNTRY_CODE"] ?? "43",
-  logLevel: (process.env["LOG_LEVEL"] ?? "info") as "debug" | "info" | "warn" | "error",
+  defaultCountryCode: (process.env["DEFAULT_COUNTRY_CODE"] ?? "43").replace(/\D/g, ""),
+  logLevel: (LOG_LEVELS as readonly string[]).includes(rawLevel)
+    ? (rawLevel as (typeof LOG_LEVELS)[number])
+    : "info",
   wa: {
-    sessionPath: process.env["WA_SESSION_PATH"] ?? "./.wwebjs_auth",
+    sessionPath: resolveFromRoot(process.env["WA_SESSION_PATH"] ?? ".wwebjs_auth"),
     sessionName: process.env["WA_SESSION_NAME"] ?? "mcp-session",
-    readyTimeoutMs: parseInt(process.env["WA_READY_TIMEOUT_MS"] ?? "30000", 10),
+    // Chrome + carga de chats puede tardar bastante en el primer arranque.
+    readyTimeoutMs: parseInt(process.env["WA_READY_TIMEOUT_MS"] ?? "60000", 10),
+    // Ruta opcional a un Chrome/Chromium ya instalado (evita depender del Chrome de puppeteer).
+    chromePath: process.env["WA_CHROME_PATH"] || undefined,
   },
 } as const;
 
-// Silencia el error de requireEnv no usada directamente — se usa para otros .env opcionales
-void requireEnv;
+/** Ruta del PNG con el último QR pendiente de escanear. */
+export const QR_PNG_PATH = path.join(config.wa.sessionPath, "qr.png");

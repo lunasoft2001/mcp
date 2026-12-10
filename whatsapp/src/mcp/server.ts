@@ -11,13 +11,13 @@ import { logger } from "../utils/logger.js";
 export function createMcpServer(): McpServer {
   const server = new McpServer({
     name: "whatsapp-mcp-server",
-    version: "1.0.0",
+    version: "1.1.0",
   });
 
   registerGroupTools(server);
   registerContactTools(server);
   registerMessageTools(server);
 
-  logger.info("Servidor MCP configurado con 10 tools.");
+  logger.info("Servidor MCP configurado.");
   return server;
 }
