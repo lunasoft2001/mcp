@@ -32,6 +32,8 @@ export const config = {
     qrMaxRetries: Math.max(1, parseInt(process.env["WA_QR_MAX_RETRIES"] ?? "5", 10) || 5),
     // QR en ASCII también en el log (stderr). Por defecto no, para no llenar el log.
     qrTerminal: /^(1|true|yes)$/i.test(process.env["WA_QR_TERMINAL"] ?? ""),
+    // En macOS, get_whatsapp_qr abre además el QR en Vista Previa. WA_QR_OPEN=0 lo desactiva.
+    qrOpen: !/^(0|false|no)$/i.test(process.env["WA_QR_OPEN"] ?? ""),
   },
 } as const;
 
