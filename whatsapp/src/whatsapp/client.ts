@@ -311,10 +311,13 @@ class WhatsAppClient {
   async openQrInViewer(): Promise<boolean> {
     if (!this.lastQr || process.platform !== "darwin" || !config.wa.qrOpen) return false;
     await QRCode.toFile(QR_PNG_PATH, this.lastQr, { width: 400, margin: 2 });
-    execFile("open", ["-a", "Preview", QR_PNG_PATH], (err) => {
-      if (err) logger.warn("No se pudo abrir el QR en Vista Previa.", { err: String(err) });
+    // Solo se informa de éxito cuando `open` termina sin error.
+    return new Promise<boolean>((resolve) => {
+      execFile("open", ["-a", "Preview", QR_PNG_PATH], { timeout: 10_000 }, (err) => {
+        if (err) logger.warn("No se pudo abrir el QR en Vista Previa.", { err: String(err) });
+        resolve(!err);
+      });
     });
-    return true;
   }
 
   /** Devuelve el QR pendiente como PNG en base64, o null si no hay QR pendiente. */
