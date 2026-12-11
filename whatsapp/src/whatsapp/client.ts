@@ -604,7 +604,16 @@ class WhatsAppClient {
     const client = await this.waitUntilReady();
     validateChatId(chatId);
     try {
-      return (await client.getProfilePicUrl(chatId)) || null;
+      // Con algunos contactos (desconocidos para la sesión) la llamada no responde nunca.
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("tiempo agotado (8 s)")), 8_000);
+      });
+      try {
+        return (await Promise.race([client.getProfilePicUrl(chatId), timeout])) || null;
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (err) {
       logger.warn("getProfilePicUrl falló.", { chatId: chatId.replace(/^\d{4}/, "****"), err: String(err).slice(0, 300) });
       return null;
