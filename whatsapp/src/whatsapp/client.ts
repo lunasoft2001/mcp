@@ -43,6 +43,9 @@ class WhatsAppClient {
   private watchedBrowsers = new WeakSet<object>();
   // Vigilante del paso "authenticated" → "ready" (ver startAuthWatchdog).
   private authWatchdog: NodeJS.Timeout | null = null;
+  // Vigilante del arranque: Chrome abierto pero WhatsApp Web nunca termina de cargar (ver startInitWatchdog).
+  private initWatchdog: NodeJS.Timeout | null = null;
+  private initStuckCount = 0;
   private authStuckCount = 0;
   private lastLoadingPercent = -1;
   private shuttingDown = false;
@@ -50,6 +53,9 @@ class WhatsAppClient {
   private events = new EventEmitter();
 
   private setStatus(status: WhatsAppStatus): void {
+    // Cualquier avance (QR, autenticando, listo, error) desactiva el vigilante de arranque.
+    if (status !== "initializing") this.clearInitWatchdog();
+    if (status === "ready") this.initStuckCount = 0;
     this.status = status;
     this.events.emit("status", status);
   }
@@ -207,6 +213,36 @@ class WhatsAppClient {
     this.authWatchdog.unref();
   }
 
+  /**
+   * A veces la página de WhatsApp Web se queda a medio cargar (readyState "loading", sin <body>)
+   * y whatsapp-web.js espera para siempre: ni QR, ni carga, ni error. Si en WA_INIT_TIMEOUT_MS
+   * no hay ningún cambio de estado, se reinicia el cliente conservando la sesión.
+   */
+  private startInitWatchdog(client: Client): void {
+    this.clearInitWatchdog();
+    this.initWatchdog = setTimeout(() => {
+      this.initWatchdog = null;
+      if (client !== this.client || this.status !== "initializing" || this.shuttingDown) return;
+      this.initStuckCount++;
+      const secs = Math.round(config.wa.initTimeoutMs / 1000);
+      if (this.initStuckCount <= config.wa.initMaxRestarts) {
+        this.lastError = `WhatsApp Web no terminó de cargar en ${secs} s; reinicio automático ${this.initStuckCount}/${config.wa.initMaxRestarts} conservando la sesión.`;
+        logger.warn(this.lastError);
+        void this.reconnect(false, true);
+      } else {
+        this.lastError = `WhatsApp Web sigue sin cargar tras ${this.initStuckCount - 1} reinicios. Revisa la conexión o usa reconnect_whatsapp.`;
+        logger.error(this.lastError);
+        void this.destroyClient().then(() => this.setStatus("disconnected"));
+      }
+    }, config.wa.initTimeoutMs);
+    this.initWatchdog.unref();
+  }
+
+  private clearInitWatchdog(): void {
+    if (this.initWatchdog) clearTimeout(this.initWatchdog);
+    this.initWatchdog = null;
+  }
+
   private clearAuthWatchdog(): void {
     if (this.authWatchdog) clearTimeout(this.authWatchdog);
     this.authWatchdog = null;
@@ -233,6 +269,7 @@ class WhatsAppClient {
       // createClient() también puede fallar (p.ej. carpeta de sesión sin permisos): va dentro del try.
       client = this.createClient();
       this.client = client;
+      this.startInitWatchdog(client);
       await client.initialize();
       if (isStale()) {
         await this.disposeStale(client);
@@ -308,7 +345,11 @@ class WhatsAppClient {
    */
   async reconnect(resetSession = false, fromWatchdog = false): Promise<void> {
     this.clearAuthWatchdog();
-    if (!fromWatchdog) this.authStuckCount = 0;
+    this.clearInitWatchdog();
+    if (!fromWatchdog) {
+      this.authStuckCount = 0;
+      this.initStuckCount = 0;
+    }
     this.lastLoadingPercent = -1;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -378,6 +419,7 @@ class WhatsAppClient {
     this.shuttingDown = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.clearAuthWatchdog();
+    this.clearInitWatchdog();
     this.events.emit("status", "shutdown");
     await this.destroyClient();
   }

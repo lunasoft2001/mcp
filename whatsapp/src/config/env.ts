@@ -38,6 +38,10 @@ export const config = {
     authTimeoutMs: parseInt(process.env["WA_AUTH_TIMEOUT_MS"] ?? "120000", 10) || 120000,
     // Reinicios automáticos por ese atasco antes de parar y avisar.
     authMaxRestarts: Math.max(0, parseInt(process.env["WA_AUTH_MAX_RESTARTS"] ?? "2", 10) || 0),
+    // Máximo que puede tardar el arranque (Chrome → QR/carga/sesión) antes de reiniciar solo.
+    initTimeoutMs: parseInt(process.env["WA_INIT_TIMEOUT_MS"] ?? "60000", 10) || 60000,
+    // Reinicios automáticos por arranque atascado antes de parar y avisar.
+    initMaxRestarts: Math.max(0, parseInt(process.env["WA_INIT_MAX_RESTARTS"] ?? "3", 10) || 0),
   },
   bridge: {
     // Puente local (127.0.0.1) para la extensión de VS Code. WA_BRIDGE_PORT=0 lo desactiva.
