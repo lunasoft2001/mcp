@@ -39,6 +39,10 @@ export const config = {
     // Reinicios automáticos por ese atasco antes de parar y avisar.
     authMaxRestarts: Math.max(0, parseInt(process.env["WA_AUTH_MAX_RESTARTS"] ?? "2", 10) || 0),
   },
+  bridge: {
+    // Puente local (127.0.0.1) para la extensión de VS Code. WA_BRIDGE_PORT=0 lo desactiva.
+    port: parseInt(process.env["WA_BRIDGE_PORT"] ?? "47821", 10) || 0,
+  },
 } as const;
 
 /** Ruta del PNG con el último QR pendiente de escanear. */
