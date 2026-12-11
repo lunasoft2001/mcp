@@ -75,6 +75,16 @@ class WhatsAppClient {
   }
 
   private registerEvents(client: Client): void {
+    // Mensajes nuevos (recibidos y enviados desde cualquier dispositivo) para el puente local.
+    client.on("message_create", (msg) => {
+      if (client !== this.client) return;
+      try {
+        this.events.emit("message", toBridgeMessage(msg));
+      } catch (err) {
+        logger.debug("No se pudo convertir un mensaje para el puente.", { err: String(err) });
+      }
+    });
+
     client.on("qr", (qr) => {
       if (client !== this.client) return; // evento de un cliente antiguo
       this.watchBrowser(client);
@@ -400,6 +410,18 @@ class WhatsAppClient {
     }
   }
 
+  /** Suscripción a cambios de estado. Devuelve la función para darse de baja. */
+  onStatus(cb: (status: WhatsAppStatus) => void): () => void {
+    this.events.on("status", cb);
+    return () => this.events.off("status", cb);
+  }
+
+  /** Suscripción a mensajes nuevos (puente local). Devuelve la función para darse de baja. */
+  onMessage(cb: (msg: BridgeMessage) => void): () => void {
+    this.events.on("message", cb);
+    return () => this.events.off("message", cb);
+  }
+
   getStatus(): WhatsAppStatus {
     return this.status;
   }
@@ -618,6 +640,37 @@ function validateGroupId(groupId: string): void {
   if (!groupId.endsWith("@g.us")) {
     throw new Error(`ID de grupo inválido: "${groupId}". Debe terminar en @g.us. Usa list_whatsapp_groups.`);
   }
+}
+
+/** Mensaje simplificado que se emite por el puente local. */
+export interface BridgeMessage {
+  id: string; // id serializado de whatsapp-web.js
+  stanzaId: string; // id del mensaje en el protocolo (coincide con ZSTANZAID de WhatsApp Desktop)
+  chatId: string;
+  fromMe: boolean;
+  author: string | null; // remitente en grupos
+  notifyName: string | null;
+  body: string;
+  type: string;
+  timestamp: number; // segundos unix
+  hasMedia: boolean;
+}
+
+function toBridgeMessage(msg: import("whatsapp-web.js").Message): BridgeMessage {
+  const remote = (msg.id as unknown as { remote: string | { _serialized: string } }).remote;
+  const data = (msg as unknown as { _data?: { notifyName?: string } })._data;
+  return {
+    id: msg.id._serialized,
+    stanzaId: msg.id.id,
+    chatId: typeof remote === "string" ? remote : remote._serialized,
+    fromMe: msg.fromMe,
+    author: msg.author ?? null,
+    notifyName: data?.notifyName ?? null,
+    body: msg.body ?? "",
+    type: msg.type,
+    timestamp: msg.timestamp,
+    hasMedia: msg.hasMedia,
+  };
 }
 
 function validateChatId(chatId: string): void {

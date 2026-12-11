@@ -13,6 +13,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { whatsappClient } from "./whatsapp/client.js";
 import { createMcpServer } from "./mcp/server.js";
 import { logger } from "./utils/logger.js";
+import { startBridge, stopBridge } from "./bridge/server.js";
 
 let closing = false;
 
@@ -24,6 +25,7 @@ async function shutdown(reason: string): Promise<void> {
   const force = setTimeout(() => process.exit(0), 8000);
   force.unref();
   try {
+    stopBridge();
     await whatsappClient.shutdown();
   } finally {
     process.exit(0);
@@ -48,6 +50,9 @@ async function main(): Promise<void> {
   // WhatsApp arranca después de conectar MCP, así las tools aparecen al instante.
   // initialize() nunca lanza: si falla, reintenta solo y el estado se ve en healthcheck_whatsapp.
   void whatsappClient.initialize();
+
+  // Puente local para la extensión de VS Code (WA_BRIDGE_PORT=0 lo desactiva).
+  startBridge();
 }
 
 // Un error inesperado de puppeteer no debe tumbar el servidor entero.
