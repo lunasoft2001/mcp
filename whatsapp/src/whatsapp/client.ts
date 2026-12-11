@@ -596,6 +596,21 @@ class WhatsAppClient {
     return numberId._serialized;
   }
 
+  /**
+   * URL temporal (pps.whatsapp.net) de la foto de perfil de un contacto o grupo,
+   * o null si no tiene foto o la oculta por privacidad.
+   */
+  async getProfilePicUrl(chatId: string): Promise<string | null> {
+    const client = await this.waitUntilReady();
+    validateChatId(chatId);
+    try {
+      return (await client.getProfilePicUrl(chatId)) || null;
+    } catch (err) {
+      logger.warn("getProfilePicUrl falló.", { chatId: chatId.replace(/^\d{4}/, "****"), err: String(err).slice(0, 300) });
+      return null;
+    }
+  }
+
   async sendMessage(chatId: string, message: string): Promise<string> {
     const client = await this.waitUntilReady();
     validateChatId(chatId);

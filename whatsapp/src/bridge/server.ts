@@ -154,6 +154,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
       return reply(res, 202, { ok: true });
     }
 
+    case "POST /avatar": {
+      const body = await readJson(req);
+      const url = await whatsappClient.getProfilePicUrl(str(body.chatId, "chatId"));
+      return reply(res, 200, { url });
+    }
+
     case "POST /send": {
       const body = await readJson(req);
       const id = await whatsappClient.sendMessage(str(body.chatId, "chatId"), str(body.text, "text"));
